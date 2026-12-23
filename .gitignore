@@ -1,0 +1,25 @@
+# Datasets, checkpoints and run outputs never go in git
+data/
+models/
+results/
+build/
+*.npy
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Secrets and local tooling
+.env*
+.superpowers/
+.omc/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+*.egg-info/
