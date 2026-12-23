@@ -1,7 +1,11 @@
 """Building blocks of the DiT block: affine-free layer norm, adaLN modulation and bidirectional attention."""
+from dataclasses import dataclass
+
 import numpy as np
 
 import scratchgpt.functional as F
+from scratchdiff.embed import LabelEmbedder, TimestepEmbedder, sincos_pos_embed_2d
+from scratchdiff.patch import patchify, unpatchify
 from scratchgpt.nn import MLP, Linear, Module
 from scratchgpt.tensor import Tensor
 
@@ -69,3 +73,84 @@ class DiTBlock(Module):
         B = x.shape[0]
         x = x + gate_msa.reshape(B, 1, D) * self.attn(modulate(layer_norm_na(x), shift_msa, scale_msa))
         return x + gate_mlp.reshape(B, 1, D) * self.mlp(modulate(layer_norm_na(x), shift_mlp, scale_mlp))
+
+
+@dataclass(frozen=True)
+class DiTConfig:
+    image_size: int = 28
+    patch: int = 4
+    channels: int = 1
+    d_model: int = 128
+    n_layer: int = 6
+    n_head: int = 4
+    mlp_ratio: int = 4
+    n_classes: int = 10
+
+    def __post_init__(self):
+        if min(self.image_size, self.patch, self.channels, self.d_model, self.n_layer, self.n_head, self.mlp_ratio,
+               self.n_classes) < 1:
+            raise ValueError(f"every size in the config must be at least 1: {self}")
+        if self.image_size % self.patch:
+            raise ValueError(f"image_size={self.image_size} is not divisible by patch={self.patch}")
+        if self.d_model % self.n_head:
+            raise ValueError(f"d_model={self.d_model} is not divisible by n_head={self.n_head}")
+        if self.d_model % 4:
+            raise ValueError(f"d_model={self.d_model} must be divisible by 4 for the position embedding")
+
+
+class FinalLayer(Module):
+    """adaLN-modulated norm and a linear layer back to patch pixels. Both layers start at zero."""
+
+    def __init__(self, d_model: int, patch: int, channels: int, rng=None):
+        self.adaLN = Linear(d_model, 2 * d_model, rng=rng)
+        self.linear = Linear(d_model, patch * patch * channels, rng=rng)
+        for layer in (self.adaLN, self.linear):
+            layer.weight.data = np.zeros_like(layer.weight.data)
+            layer.bias.data = np.zeros_like(layer.bias.data)
+
+    def forward(self, x: Tensor, c: Tensor) -> Tensor:
+        D = x.shape[-1]
+        m = self.adaLN(c.silu())
+        shift, scale = m[:, :D], m[:, D:]
+        return self.linear(modulate(layer_norm_na(x), shift, scale))
+
+
+class DiT(Module):
+    """Diffusion transformer: noisy image, timestep and class label in, an image-shaped prediction out.
+
+    The prediction is zero at init because the final layer is zero, so a fresh model outputs exactly 0.
+    """
+
+    def __init__(self, cfg: DiTConfig, rng=None):
+        rng = rng or np.random.default_rng()
+        self.cfg = cfg
+        p, d = cfg.patch, cfg.d_model
+        self.patch_embed = Linear(p * p * cfg.channels, d, rng=rng)
+        xavier_(self.patch_embed, rng)
+        self.pos = sincos_pos_embed_2d(d, cfg.image_size // p)  # fixed, not a parameter
+        self.t_embed = TimestepEmbedder(d, rng=rng)
+        self.y_embed = LabelEmbedder(cfg.n_classes, d, rng=rng)
+        self.blocks = [DiTBlock(d, cfg.n_head, cfg.mlp_ratio, rng=rng) for _ in range(cfg.n_layer)]
+        self.final = FinalLayer(d, p, cfg.channels, rng=rng)
+
+    def num_parameters(self) -> int:
+        return sum(p.data.size for _, p in self.named_parameters())
+
+    def forward(self, x, t: np.ndarray, y: np.ndarray) -> Tensor:
+        cfg = self.cfg
+        dtype = self.patch_embed.weight.data.dtype
+        if not isinstance(x, Tensor):
+            x = Tensor(np.asarray(x, dtype=dtype))
+        elif x.data.dtype != dtype:
+            x = Tensor(x.data.astype(dtype))  # a Tensor that already has the right dtype keeps its graph
+        B = x.shape[0] if x.ndim else 0
+        want = (B, cfg.channels, cfg.image_size, cfg.image_size)
+        if x.ndim != 4 or x.shape != want or np.shape(t) != (B,) or np.shape(y) != (B,):
+            raise ValueError(f"expected an image batch of shape (B, {cfg.channels}, {cfg.image_size}, "
+                             f"{cfg.image_size}) with one timestep and label each, got x {x.shape}, t {np.shape(t)}, "
+                             f"y {np.shape(y)}")
+        h = self.patch_embed(patchify(x, cfg.patch)) + Tensor(self.pos.astype(dtype))
+        c = self.t_embed(t) + self.y_embed(y)
+        for block in self.blocks:
+            h = block(h, c)
+        return unpatchify(self.final(h, c), cfg.patch, cfg.channels, cfg.image_size)
