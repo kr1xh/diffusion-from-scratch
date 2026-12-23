@@ -2,7 +2,7 @@
 import numpy as np
 
 import scratchgpt.functional as F
-from scratchgpt.nn import Linear, Module
+from scratchgpt.nn import MLP, Linear, Module
 from scratchgpt.tensor import Tensor
 
 
@@ -36,3 +36,36 @@ class Attention(Module):
         q, k, v = qkv[:, :H], qkv[:, H:2 * H], qkv[:, 2 * H:]
         weights = F.softmax((q @ k.T) * (1.0 / np.sqrt(C // H)), axis=-1)
         return self.proj((weights @ v).transpose(0, 2, 1, 3).reshape(B, T, C))
+
+
+def xavier_(linear: Linear, rng) -> None:
+    """Xavier-uniform weight and zero bias, in place."""
+    n_in, n_out = linear.weight.shape
+    limit = np.sqrt(6.0 / (n_in + n_out))
+    linear.weight.data = rng.uniform(-limit, limit, (n_in, n_out)).astype(linear.weight.data.dtype)
+    linear.bias.data = np.zeros_like(linear.bias.data)
+
+
+class DiTBlock(Module):
+    """Transformer block with adaLN-Zero: the condition sets shift, scale and gate for both sublayers.
+
+    The modulation layer starts at zero, so every gate is 0 and the block is the identity at init.
+    """
+
+    def __init__(self, d_model: int, n_head: int, mlp_ratio: int = 4, rng=None):
+        rng = rng or np.random.default_rng()
+        self.attn = Attention(d_model, n_head, rng=rng)
+        self.mlp = MLP([d_model, d_model * mlp_ratio, d_model], activation="gelu", rng=rng)
+        self.adaLN = Linear(d_model, 6 * d_model, rng=rng)
+        for layer in (self.attn.qkv, self.attn.proj, *self.mlp.layers):
+            xavier_(layer, rng)
+        self.adaLN.weight.data = np.zeros_like(self.adaLN.weight.data)
+        self.adaLN.bias.data = np.zeros_like(self.adaLN.bias.data)
+
+    def forward(self, x: Tensor, c: Tensor) -> Tensor:
+        D = x.shape[-1]
+        m = self.adaLN(c.silu())
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (m[:, i * D:(i + 1) * D] for i in range(6))
+        B = x.shape[0]
+        x = x + gate_msa.reshape(B, 1, D) * self.attn(modulate(layer_norm_na(x), shift_msa, scale_msa))
+        return x + gate_mlp.reshape(B, 1, D) * self.mlp(modulate(layer_norm_na(x), shift_mlp, scale_mlp))
