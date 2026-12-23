@@ -15,6 +15,25 @@ def timestep_embedding(t: torch.Tensor, dim: int, max_period: float = 10000.0) -
     return torch.cat([emb, torch.zeros_like(emb[:, :1])], dim=-1) if dim % 2 else emb
 
 
+def layer_norm_na(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Layer norm over the last axis with no scale or shift."""
+    return F.layer_norm(x, x.shape[-1:], None, None, eps)
+
+
+def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """x (B, T, C), shift and scale (B, C)."""
+    return x * (1 + scale[:, None, :]) + shift[:, None, :]
+
+
+def attention(P: dict, prefix: str, x: torch.Tensor, heads: int) -> torch.Tensor:
+    """Bidirectional multi-head self-attention: one qkv matmul, no mask."""
+    B, T, C = x.shape
+    qkv = (x @ P[f"{prefix}qkv.weight"] + P[f"{prefix}qkv.bias"]).reshape(B, T, 3 * heads, C // heads).transpose(1, 2)
+    q, k, v = qkv[:, :heads], qkv[:, heads:2 * heads], qkv[:, 2 * heads:]
+    out = F.scaled_dot_product_attention(q, k, v)
+    return out.transpose(1, 2).reshape(B, T, C) @ P[f"{prefix}proj.weight"] + P[f"{prefix}proj.bias"]
+
+
 def timestep_embedder(P: dict, prefix: str, t, freq_dim: int) -> torch.Tensor:
     """TimestepEmbedder: embedding, Linear, SiLU, Linear."""
     e = timestep_embedding(torch.as_tensor(t), freq_dim)
