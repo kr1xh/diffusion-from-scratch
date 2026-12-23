@@ -34,6 +34,16 @@ def attention(P: dict, prefix: str, x: torch.Tensor, heads: int) -> torch.Tensor
     return out.transpose(1, 2).reshape(B, T, C) @ P[f"{prefix}proj.weight"] + P[f"{prefix}proj.bias"]
 
 
+def dit_block(P: dict, prefix: str, x: torch.Tensor, c: torch.Tensor, heads: int) -> torch.Tensor:
+    """adaLN-Zero block: x (B, T, D), condition c (B, D)."""
+    m = F.silu(c) @ P[f"{prefix}adaLN.weight"] + P[f"{prefix}adaLN.bias"]
+    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = m.chunk(6, dim=-1)
+    x = x + gate_msa[:, None, :] * attention(P, f"{prefix}attn.", modulate(layer_norm_na(x), shift_msa, scale_msa), heads)
+    h = modulate(layer_norm_na(x), shift_mlp, scale_mlp)
+    h = F.gelu(h @ P[f"{prefix}mlp.layers.0.weight"] + P[f"{prefix}mlp.layers.0.bias"], approximate="tanh")
+    return x + gate_mlp[:, None, :] * (h @ P[f"{prefix}mlp.layers.1.weight"] + P[f"{prefix}mlp.layers.1.bias"])
+
+
 def timestep_embedder(P: dict, prefix: str, t, freq_dim: int) -> torch.Tensor:
     """TimestepEmbedder: embedding, Linear, SiLU, Linear."""
     e = timestep_embedding(torch.as_tensor(t), freq_dim)
