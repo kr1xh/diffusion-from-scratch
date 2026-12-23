@@ -3,7 +3,7 @@
 ## Setup
 
 ```bash
-python3.12 -m venv .venv
+python3 -m venv .venv       # Python 3.11 or newer; on Windows: py -3.12 -m venv .venv
 source .venv/bin/activate   # on Windows: .venv\Scripts\activate
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[dev]"
