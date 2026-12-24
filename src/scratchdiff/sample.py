@@ -12,7 +12,7 @@ import numpy as np
 from scratchdiff.grid import save_grid
 from scratchdiff.guidance import guided
 from scratchdiff.predict import model_fn_from
-from scratchdiff.samplers import sample_ancestral, sample_ddim, sample_euler, sample_midpoint
+from scratchdiff.samplers import _check_steps, sample_ancestral, sample_ddim, sample_euler, sample_midpoint
 from scratchdiff.train import TrainConfig, load_run, schedule_for
 
 SAMPLERS = {"eps": ("ddim", "ancestral"), "flow": ("euler", "midpoint")}
@@ -23,11 +23,14 @@ def generate(cfg: TrainConfig, model, *, n: int, steps: int, guidance: float, sa
     """n float32 images (n, C, H, W). `guidance` is the scale of classifier-free guidance, 1 for none."""
     if sampler not in SAMPLERS[cfg.objective]:
         raise ValueError(f"sampler {sampler!r} does not fit a {cfg.objective} run, use one of {SAMPLERS[cfg.objective]}")
+    _check_steps(steps)  # ancestral ignores it, but a bad value is still a mistake
+    if not 0 <= eta <= 1:  # also false for NaN; only ddim uses it
+        raise ValueError(f"eta must lie in [0, 1], got {eta}")
     m = cfg.model
+    fn = guided(model_fn_from(model), guidance, m.n_classes)  # checks the scale
     if guidance != 1 and cfg.p_uncond == 0:
         raise ValueError("guidance needs a run trained with label dropout: its null label was never trained, "
                          "use guidance 1")
-    fn = guided(model_fn_from(model), guidance, m.n_classes)
     y = np.arange(n) % m.n_classes
     shape = (n, m.channels, m.image_size, m.image_size)
     rng = np.random.default_rng(seed)
@@ -63,13 +66,18 @@ def main(argv=None) -> int:
             run.emas[args.ema].copy_to(run.model)
         cfg = run.config
         sampler = args.sampler or SAMPLERS[cfg.objective][0]
+        if cfg.model.channels != 1:  # refuse before the sampling, not after it
+            raise ValueError(f"the grid writer handles one-channel images and this run has {cfg.model.channels}")
+        if Path(args.out).is_dir():
+            raise ValueError(f"{args.out} is a folder, not a PNG file")
         images = generate(cfg, run.model, n=args.n, steps=args.steps, guidance=args.guidance, sampler=sampler,
                           eta=args.eta, seed=args.seed)
         save_grid(images, Path(args.out), nrow=cfg.model.n_classes)  # a row holds one image of every class
     except (ValueError, OSError, FloatingPointError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    print(f"wrote {len(images)} {sampler} samples to {args.out}")
+    used = schedule_for(cfg).T if sampler == "ancestral" else args.steps
+    print(f"wrote {len(images)} {sampler} samples ({used} steps) to {args.out}")
     return 0
 
 

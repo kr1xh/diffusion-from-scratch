@@ -18,6 +18,7 @@ from scratchdiff.train import load_run, schedule_for, train
 from scratchgpt.tensor import Tensor
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+UNSET = object()  # a fake sampler's default, so a test can tell "generate passed nothing" from any value
 EPS = replace(TINY, steps=4, ckpt_every=2, ema_decays=(0.1, 0.3))
 FLOW = replace(EPS, objective="flow")
 
@@ -236,7 +237,7 @@ def test_generate_refuses_a_sampler_the_objective_cannot_use(cfg, sampler):
 def test_generate_gives_the_ddim_sampler_the_labels_settings_and_the_training_schedule(monkeypatch):
     seen = {}
 
-    def fake(model_fn, s, shape, y, steps, eta=0.0, rng=None, clip=True, kind="linear"):
+    def fake(model_fn, s, shape, y, steps, eta=0.0, rng=None, clip=UNSET, kind=UNSET):
         seen.update(s=s, shape=shape, y=y, steps=steps, eta=eta, rng=rng, clip=clip, kind=kind)
         return np.zeros(shape, np.float32)
 
@@ -244,7 +245,7 @@ def test_generate_gives_the_ddim_sampler_the_labels_settings_and_the_training_sc
     generate(EPS, live_model(), n=7, steps=5, guidance=1.0, sampler="ddim", eta=0.3, seed=9)
     assert seen["shape"] == (7, 1, 8, 8) and seen["steps"] == 5 and seen["eta"] == 0.3
     assert seen["y"].tolist() == [0, 1, 2, 0, 1, 2, 0]  # the labels cycle through the three classes
-    assert seen["clip"] is True and seen["kind"] == "linear"
+    assert seen["clip"] is UNSET and seen["kind"] is UNSET  # clipping and spacing stay the sampler's defaults
     assert seen["rng"].bit_generator.state == np.random.default_rng(9).bit_generator.state
     assert np.array_equal(seen["s"].alpha_bar, schedule_for(EPS).alpha_bar)
     generate(replace(EPS, schedule="cosine"), live_model(), n=2, steps=2, guidance=1.0, sampler="ddim", eta=0.0, seed=0)
@@ -254,13 +255,13 @@ def test_generate_gives_the_ddim_sampler_the_labels_settings_and_the_training_sc
 def test_generate_gives_the_ancestral_sampler_the_schedule_and_no_step_count(monkeypatch):
     seen = {}
 
-    def fake(model_fn, s, shape, y, rng, clip=True):
+    def fake(model_fn, s, shape, y, rng, clip=UNSET):
         seen.update(s=s, shape=shape, y=y, rng=rng, clip=clip)
         return np.zeros(shape, np.float32)
 
     monkeypatch.setattr(sample_mod, "sample_ancestral", fake)
     generate(EPS, live_model(), n=4, steps=99, guidance=1.0, sampler="ancestral", eta=0.0, seed=2)
-    assert seen["y"].tolist() == [0, 1, 2, 0] and seen["clip"] is True
+    assert seen["y"].tolist() == [0, 1, 2, 0] and seen["clip"] is UNSET
     assert seen["rng"].bit_generator.state == np.random.default_rng(2).bit_generator.state
     assert np.array_equal(seen["s"].alpha_bar, schedule_for(EPS).alpha_bar)
 
@@ -295,9 +296,50 @@ def test_generate_refuses_guidance_on_a_run_that_never_dropped_its_labels(guidan
     assert generate(cfg, model, guidance=1.0, **kw).shape == (2, 1, 8, 8)
 
 
+@pytest.mark.parametrize("guidance", [float("nan"), -1.0])
+def test_generate_names_a_bad_guidance_scale_before_the_label_dropout_problem(guidance):
+    with pytest.raises(ValueError, match="scale must be"):
+        generate(replace(EPS, p_uncond=0.0), live_model(), n=2, steps=2, guidance=guidance, sampler="ddim", eta=0.0,
+                 seed=0)
+
+
+@pytest.mark.parametrize("cfg, sampler, kw, message", [
+    (EPS, "ddim", dict(eta=2.0), "eta must lie in"),
+    (EPS, "ddim", dict(eta=-0.1), "eta must lie in"),
+    (EPS, "ancestral", dict(eta=float("nan")), "eta must lie in"),
+    (FLOW, "euler", dict(eta=5.0), "eta must lie in"),
+    (FLOW, "euler", dict(eta=1.5), "eta must lie in"),  # ddim would catch these two itself; the other samplers cannot
+    (FLOW, "midpoint", dict(eta=-0.1), "eta must lie in"),
+    (EPS, "ancestral", dict(eta=-0.1), "eta must lie in"),
+    (EPS, "ancestral", dict(eta=1.5), "eta must lie in"),
+    (EPS, "ddim", dict(steps=0), "steps must be an integer of at least 1"),
+    (EPS, "ancestral", dict(steps=-3), "steps must be an integer of at least 1"),
+    (FLOW, "midpoint", dict(steps=0), "steps must be an integer of at least 1"),
+])
+def test_generate_checks_eta_and_steps_whichever_sampler_runs(cfg, sampler, kw, message):
+    args = dict(n=2, steps=2, guidance=1.0, eta=0.0, seed=0) | kw
+    with pytest.raises(ValueError, match=message):
+        generate(cfg, live_model(), sampler=sampler, **args)
+
+
+def test_generate_chunks_the_doubled_batch_that_guidance_makes():
+    stub = Stub()
+    generate(EPS, stub, n=200, steps=1, guidance=2.0, sampler="ddim", eta=0.0, seed=0)
+    assert stub.seen == [(256, 256, 256), (144, 144, 144)]  # 200 images and their 200 null-label twins
+
+
 # the command
 
-@pytest.mark.parametrize("n, size", [(6, (2 * 9 + 1, 3 * 9 + 1)), (2, (9 + 1, 2 * 9 + 1)), (7, (3 * 9 + 1, 3 * 9 + 1))])
+@pytest.fixture(scope="module")
+def rgb_run(tmp_path_factory):
+    run = tmp_path_factory.mktemp("rgb") / "run"
+    x, y = problem()
+    train(replace(EPS, model=replace(EPS.model, channels=3)), np.repeat(x, 3, axis=1), y, run)
+    return run
+
+
+@pytest.mark.parametrize("n, size", [(6, (2 * 9 + 1, 3 * 9 + 1)), (2, (9 + 1, 2 * 9 + 1)), (7, (3 * 9 + 1, 3 * 9 + 1)),
+                                     (1, (9 + 1, 9 + 1))])
 def test_sample_cli_on_a_tiny_run(eps_run, tmp_path, capsys, n, size):
     out = tmp_path / "grid.png"
     assert main(["--run", str(eps_run), "--n", str(n), "--steps", "3", "--ema", "0.1", "--out", str(out)]) == 0
@@ -364,6 +406,8 @@ def test_sample_cli_hands_its_flags_to_generate_and_picks_the_sampler_from_the_o
     flags = ["--n", "4", "--steps", "7", "--guidance", "1.5", "--eta", "0.5", "--seed", "3", "--sampler", "ancestral"]
     assert main(["--run", str(eps_run), "--ema", "none", "--out", out, *flags]) == 0
     assert calls[-1][2] == dict(n=4, steps=7, guidance=1.5, sampler="ancestral", eta=0.5, seed=3)
+    assert main(["--run", str(flow_run), "--ema", "none", "--out", out, "--sampler", "midpoint"]) == 0
+    assert calls[-1][2]["sampler"] == "midpoint"
 
 
 def test_sample_cli_uses_the_0_999_ema_and_writes_grid_png_by_default(tmp_path, monkeypatch):
@@ -387,9 +431,25 @@ def test_sample_cli_reports_a_failure_while_sampling_or_saving(eps_run, tmp_path
     assert capsys.readouterr().err == f"error: {error}\n"
 
 
-def test_sample_cli_reports_a_picture_it_cannot_write(eps_run, tmp_path, capsys):
-    assert main(["--run", str(eps_run), "--ema", "none", "--n", "2", "--steps", "2", "--out", str(tmp_path)]) == 1
-    assert capsys.readouterr().err.startswith("error: ")  # the picture's path is an existing folder
+def test_sample_cli_refuses_before_sampling_what_the_picture_cannot_hold(rgb_run, eps_run, tmp_path, monkeypatch, capsys):
+    def no_sampling(*args, **kwargs):
+        raise AssertionError("sampled although the picture cannot be written")
+
+    monkeypatch.setattr(sample_mod, "generate", no_sampling)
+    out = tmp_path / "g.png"
+    assert main(["--run", str(rgb_run), "--ema", "none", "--out", str(out)]) == 1
+    assert "one-channel" in capsys.readouterr().err
+    assert main(["--run", str(eps_run), "--ema", "none", "--out", str(tmp_path)]) == 1  # the path is a folder
+    assert "is a folder" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_sample_cli_says_how_many_steps_it_took(eps_run, tmp_path, capsys):
+    base = ["--run", str(eps_run), "--ema", "none", "--n", "2", "--out", str(tmp_path / "g.png")]
+    assert main([*base, "--steps", "3"]) == 0
+    assert "(3 steps)" in capsys.readouterr().out
+    assert main([*base, "--steps", "3", "--sampler", "ancestral"]) == 0  # all 1000, whatever --steps says
+    assert "(1000 steps)" in capsys.readouterr().out
 
 
 def test_sample_cli_says_so_when_the_run_has_no_checkpoint(tmp_path, capsys):
@@ -397,13 +457,27 @@ def test_sample_cli_says_so_when_the_run_has_no_checkpoint(tmp_path, capsys):
     assert "no checkpoint" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("flags", [["--n", "0"], ["--steps", "0"], ["--eta", "2"], ["--eta", "nan"],
-                                   ["--guidance", "-1"], ["--seed", "-1"]])
-def test_sample_cli_reports_a_bad_number_and_writes_nothing(eps_run, tmp_path, capsys, flags):
+@pytest.mark.parametrize("flags, message", [
+    (["--n", "0"], "batch shape with positive sizes"), (["--steps", "0"], "steps must be an integer of at least 1"),
+    (["--eta", "2"], "eta must lie in"), (["--eta", "nan"], "eta must lie in"),
+    (["--guidance", "-1"], "scale must be"), (["--seed", "-1"], "non-negative"),
+])
+def test_sample_cli_reports_a_bad_number_and_writes_nothing(eps_run, tmp_path, capsys, flags, message):
     out = tmp_path / "g.png"
     assert main(["--run", str(eps_run), "--ema", "0.1", "--out", str(out), *flags]) == 1
-    assert capsys.readouterr().err.startswith("error: ")
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and message in err
     assert not out.exists()
+
+
+def test_sample_cli_checks_eta_and_steps_whichever_sampler_runs(eps_run, flow_run, tmp_path, capsys):
+    for run, sampler, flag, value, message in (
+            (eps_run, "ancestral", "--eta", "nan", "eta must lie in"), (eps_run, "ancestral", "--steps", "-3", "steps must be"),
+            (flow_run, "euler", "--eta", "5", "eta must lie in"), (flow_run, "midpoint", "--steps", "0", "steps must be")):
+        assert main(["--run", str(run), "--ema", "none", "--sampler", sampler, flag, value,
+                     "--out", str(tmp_path / "g.png")]) == 1
+        assert message in capsys.readouterr().err, (sampler, flag)
+    assert not (tmp_path / "g.png").exists()
 
 
 def test_sample_cli_refuses_a_sampler_the_run_cannot_use(eps_run, flow_run, tmp_path, capsys):
