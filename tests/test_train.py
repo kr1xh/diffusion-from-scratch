@@ -175,7 +175,8 @@ def test_a_bad_state_for_one_stream_changes_none_of_them():
         g.random(3)
     before = s.state()
     huge = {**donor.state()["noise"], "state": {"state": 2**200, "inc": 1}}  # too big for the C integer: OverflowError
-    for bad in (1, {}, {**donor.state()["noise"], "bit_generator": "MT19937"}, huge):
+    inexact = {**donor.state()["noise"], "state": {"state": 1.5, "inc": 1}}  # numpy would quietly keep 1
+    for bad in (1, {}, {**donor.state()["noise"], "bit_generator": "MT19937"}, huge, inexact):
         state = {**donor.state(), "noise": bad}  # init and data are fine, the third one is not
         with pytest.raises(ValueError, match="stream state for noise is not valid"):
             s.set_state(state)
@@ -384,9 +385,18 @@ def damaged(run, kind):
             arrays["meta"] = np.array(str(arrays["meta"]), dtype=object)  # np.load must refuse pickles
         elif kind in ("bad step", "negative step", "step is text", "bad counters", "bad ema counters", "bad stream state",
                       "bad config", "negative ema counter", "negative opt counter", "ema counter ahead",
-                      "ema counter behind", "opt counter ahead", "step beyond the end"):
+                      "ema counter behind", "opt counter ahead", "step beyond the end", "step is a float",
+                      "ema counter float", "opt counter float", "stream state inexact"):
             m = json.loads(str(arrays["meta"]))
-            if kind == "step beyond the end":
+            if kind == "step is a float":
+                m["step"] = float(m["step"])  # 5.0 passes every later comparison, so only the type check stops it
+            elif kind == "ema counter float":
+                m["ema_n"] = [float(n) for n in m["ema_n"]]
+            elif kind == "opt counter float":
+                m["opt_t"] = [float(t) for t in m["opt_t"]]
+            elif kind == "stream state inexact":
+                m["streams"]["init"]["state"]["state"] = 1.5
+            elif kind == "step beyond the end":
                 m["step"] = 99  # the counters agree with it, so only the step itself gives it away
                 m["ema_n"] = [99] * len(m["ema_n"])
             elif kind == "ema counter ahead":
@@ -437,7 +447,8 @@ KINDS = ["truncated", "empty", "garbage", "flipped byte", "no meta", "missing ar
          "bad counters", "meta not an object", "pickled meta", "negative step", "step is text", "bad ema counters",
          "bad stream state", "bad config", "missing moment", "missing ema", "wrong moment shape", "wrong ema shape",
          "negative ema counter", "negative opt counter", "ema counter ahead", "ema counter behind", "opt counter ahead",
-         "extra array", "model dtype", "model nan", "ema nan", "moment nan", "step beyond the end"]
+         "extra array", "model dtype", "model nan", "ema nan", "moment nan", "step beyond the end",
+         "step is a float", "ema counter float", "opt counter float", "stream state inexact"]
 
 
 @pytest.mark.parametrize("kind", KINDS)

@@ -118,6 +118,8 @@ class Streams:
                 g = getattr(self, n) if apply else np.random.Generator(np.random.PCG64())
                 try:
                     g.bit_generator.state = d[n]
+                    if g.bit_generator.state != d[n]:  # numpy truncates a float state to an int without complaint
+                        raise ValueError("it does not survive a round trip")
                 except (TypeError, ValueError, KeyError, OverflowError) as e:
                     raise ValueError(f"stream state for {n} is not valid: {e}") from e
 
