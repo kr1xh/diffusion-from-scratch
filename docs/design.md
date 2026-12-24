@@ -1,6 +1,6 @@
 # diffusion-from-scratch: design
 
-Status: draft for approval, 2026-12-24. This file is the public version. It is copied into the new repo as `docs/design.md` in Phase 0. Private notes live in `diffusion-from-scratch-notes.md` in the same folder and are never copied. No repo, package or code exists yet.
+Status: approved 2026-12-24. This is the design as approved. It says what will be built and measured, and it holds no results.
 
 ## 1. Intent
 

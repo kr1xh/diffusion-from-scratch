@@ -4,15 +4,51 @@ A diffusion model written from scratch in NumPy on a laptop CPU. It reuses the a
 
 Work in progress. The design is in [docs/design.md](docs/design.md).
 
-## What exists now (v0.1.0)
+![Training and sampling share one denoiser. An image and its label are noised, the denoiser learns to remove the noise, and a sampler calls it step by step to turn pure noise into digits.](docs/figures/pipeline.png)
 
-The engine pieces for the denoiser:
+## What works now (v0.2.0)
 
-- patch and unpatch, sine-cosine position embedding, timestep and label embedding (with a null label), covered by their own tests
-- the adaLN-Zero transformer block and the full DiT, 1,869,072 parameters at the default size (28 pixels, patch 4, width 128, 6 layers, 4 heads), both checked against a float64 PyTorch reference
-- an EMA of the weights with warm-up, covered by its own tests
+The diffusion core is in place and tested. There is no trained model and there are no study results yet.
 
-There is no noise schedule, sampler or training script yet. They come in the next releases.
+- noise schedules (linear and cosine), the forward noising step, the conversions between noise, clean image and velocity, and the straight flow path
+- the training batch and loss for both objectives: noise prediction (`eps`) and flow velocity (`flow`)
+- four samplers: DDIM with an eta knob and ancestral for `eps` runs, Euler and midpoint for `flow` runs, plus classifier-free guidance with a null label
+- a resumable trainer with AdamW, a cosine learning rate, gradient clipping, EMA weights and checkpoints that are written atomically
+- a verified MNIST download and a command that samples a grid of digits from a run
+- from v0.1.0: patch and unpatch, sine-cosine position embedding, timestep and label embedding, the adaLN-Zero block and the full DiT (1,869,072 parameters at the default size of 28 pixels, patch 4, width 128, 6 layers and 4 heads, checked against a float64 PyTorch reference), and an EMA of the weights with warm-up
+
+### Get the data
+
+```
+python -m scratchdiff.data --root data
+```
+
+This downloads the four MNIST files, checks each against a pinned SHA-256 digest and refuses a file that does not match. The mirrors are listed in `src/scratchdiff/data.py`.
+
+### Train and sample
+
+There is no training command line yet, so `train` is the entry point. The run folder it writes is what the sampling command reads:
+
+```python
+from pathlib import Path
+
+from scratchdiff.data import load_mnist, to_unit_range
+from scratchdiff.nn import DiTConfig
+from scratchdiff.train import TrainConfig, train
+
+mnist = load_mnist(Path("data"))
+x = to_unit_range(mnist.x_train).reshape(-1, 1, 28, 28)
+cfg = TrainConfig(model=DiTConfig(), steps=1000)
+train(cfg, x, mnist.y_train, Path("runs/first"))
+```
+
+A default-size trainer step took about 1.4 s on the laptop described below, so 1000 steps take about 23 minutes. If a run is interrupted, call `train` again with the same arguments and it resumes from the last checkpoint. The design leaves the run length to a pilot, so no sample quality is claimed here.
+
+```
+python -m scratchdiff.sample --run runs/first --n 20 --out grid.png
+```
+
+Each row of the PNG holds one image of every class. `--sampler` takes `ddim` or `ancestral` for an `eps` run and `euler` or `midpoint` for a `flow` run. `--steps` sets the step count (ancestral always takes 1000). `--ema` picks the EMA decay, or `none` for the raw weights. `--guidance` sets the guidance scale: 1 is off, and any other value needs a run trained with label dropout.
 
 ## Install
 
@@ -24,7 +60,7 @@ python -m venv .venv
 
 ## Step time
 
-One training step is: draw noise, forward, loss, backward, AdamW, EMA update. Until the noise schedule exists the step uses random timesteps, an epsilon target and a mean squared error on the output, so the number measures cost and not training quality.
+The benchmark step is: draw noise, forward, loss, backward, AdamW, EMA update. It uses random timesteps, an epsilon target and a mean squared error on the output, so the number measures cost and not training quality. The trainer also draws each batch from the data, applies the noise schedule and clips the gradient. Timed by hand over 13 steps at the default size, its median step was 1.37 s.
 
 ```
 python bench/step_time.py --batch 64 --repeats 5
