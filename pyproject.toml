@@ -1,6 +1,6 @@
 [project]
 name = "scratchdiff"
-version = "0.1.0"
+version = "0.2.0"
 description = "A diffusion model from scratch on a laptop CPU: NumPy autograd, a DiT denoiser, DDPM, DDIM and flow samplers, measured studies"
 readme = "README.md"
 requires-python = ">=3.11"
