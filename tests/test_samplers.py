@@ -2,8 +2,16 @@ import numpy as np
 import pytest
 from hypothesis import given, settings, strategies as st
 
-from scratchdiff.process import posterior, x0_from_eps
-from scratchdiff.samplers import ddim_sigma, ddim_step, ddim_timesteps, sample_ancestral, sample_ddim
+from scratchdiff.process import TIME_SCALE, posterior, x0_from_eps
+from scratchdiff.samplers import (
+    ddim_sigma,
+    ddim_step,
+    ddim_timesteps,
+    sample_ancestral,
+    sample_ddim,
+    sample_euler,
+    sample_midpoint,
+)
 from scratchdiff.schedule import cosine_betas, linear_betas, make_schedule
 
 S100 = make_schedule(linear_betas(100))
@@ -381,3 +389,138 @@ def test_rng_none_draws_fresh_noise():
     a = sample_ddim(fn, S100, (1, 1, 4, 4), np.zeros(1, dtype=int), 2)
     b = sample_ddim(fn, S100, (1, 1, 4, 4), np.zeros(1, dtype=int), 2)
     assert a.shape == (1, 1, 4, 4) and not np.array_equal(a, b)
+
+
+# flow samplers: time 0 is noise, time 1 is data, the model sees t * TIME_SCALE
+
+
+def flow_oracle(x_data):
+    """The exact velocity of the straight path to x_data: (x_data - x) / (1 - t)."""
+
+    def fn(x, t, y):
+        return ((x_data - x) / (1 - t / TIME_SCALE).reshape(-1, 1, 1, 1)).astype(np.float32)
+
+    return fn
+
+
+@pytest.mark.parametrize("sampler", [sample_euler, sample_midpoint])
+@pytest.mark.parametrize("steps", [1, 4, 50])
+def test_flow_samplers_with_the_oracle_velocity_are_exact(sampler, steps):
+    x_data = x0_batch()
+    out = sampler(flow_oracle(x_data), x_data.shape, np.zeros(3, dtype=int), steps, np.random.default_rng(1))
+    assert out.dtype == np.float32 and out.shape == x_data.shape
+    np.testing.assert_allclose(out, x_data, atol=1e-4)
+
+
+@pytest.mark.parametrize("sampler,per_step", [(sample_euler, 1), (sample_midpoint, 2)])
+def test_flow_call_counts_and_times(sampler, per_step):
+    seen = []
+
+    def fn(x, t, y):
+        seen.append((t.copy(), x.dtype, y.copy()))
+        return np.zeros_like(x)
+
+    y = np.array([1, 2])
+    sampler(fn, (2, 1, 4, 4), y, 5, np.random.default_rng(0))
+    assert len(seen) == 5 * per_step
+    h = 1 / 5
+    expected = [k * h for k in range(5)] if per_step == 1 else [k * h + o for k in range(5) for o in (0, h / 2)]
+    for (t, dtype, labels), want in zip(seen, expected):
+        assert t.shape == (2,) and t.dtype == np.float64 and dtype == np.float32
+        np.testing.assert_allclose(t, want * TIME_SCALE)
+        np.testing.assert_array_equal(labels, y)
+
+
+def test_midpoint_is_more_accurate_than_euler_on_a_curved_flow():
+    # v(x, t) = x from x = 1 over [0, 1] ends at e
+    grow = lambda x, t, y: x  # noqa: E731
+    args = ((1, 1, 1, 1), np.zeros(1, dtype=int), 20)
+    euler = sample_euler(grow, *args, CountingRng(ones=True)).item()
+    mid = sample_midpoint(grow, *args, CountingRng(ones=True)).item()
+    assert euler == pytest.approx((1 + 1 / 20) ** 20, rel=1e-5)
+    assert mid == pytest.approx((1 + 1 / 20 + 1 / 800) ** 20, rel=1e-5)
+    assert abs(mid - np.e) < abs(euler - np.e) / 10
+
+
+@pytest.mark.parametrize("sampler", [sample_euler, sample_midpoint])
+def test_flow_samplers_start_from_the_rng_noise_and_are_seeded(sampler):
+    fn = lambda x, t, y: -x  # noqa: E731
+    run = lambda seed: sampler(fn, (2, 1, 4, 4), np.zeros(2, dtype=int), 6, np.random.default_rng(seed))  # noqa: E731
+    np.testing.assert_array_equal(run(3), run(3))
+    assert not np.array_equal(run(3), run(4))
+    rng = CountingRng()
+    sampler(fn, (2, 1, 4, 4), np.zeros(2, dtype=int), 6, rng)
+    assert rng.draws == 1  # no noise is injected during the flow
+
+
+@pytest.mark.parametrize("sampler", [sample_euler, sample_midpoint])
+@pytest.mark.parametrize("steps", [0, -1, 1.0, True, None])
+def test_flow_samplers_reject_bad_step_counts(sampler, steps):
+    with pytest.raises(ValueError, match="steps"):
+        sampler(lambda x, t, y: x, (1, 1, 4, 4), np.zeros(1, dtype=int), steps, np.random.default_rng(0))
+
+
+@pytest.mark.parametrize("sampler", [sample_euler, sample_midpoint])
+def test_flow_samplers_validate_labels_shape_and_model_output(sampler):
+    rng, ok = np.random.default_rng(0), lambda x, t, y: np.zeros_like(x)  # noqa: E731
+    for y in (np.zeros(3, dtype=int), np.zeros(2), np.array([True, False])):
+        with pytest.raises(ValueError, match="labels"):
+            sampler(ok, (2, 1, 4, 4), y, 3, rng)
+    with pytest.raises(ValueError, match="shape"):
+        sampler(ok, (0, 1, 4, 4), np.zeros(0, dtype=int), 3, rng)
+    with pytest.raises(ValueError, match="model output"):
+        sampler(lambda x, t, y: np.zeros((1, 1, 4, 4)), (2, 1, 4, 4), np.zeros(2, dtype=int), 3, rng)
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        sampler(lambda x, t, y: np.full_like(x, np.inf), (1, 1, 4, 4), np.zeros(1, dtype=int), 3, rng)
+
+
+@pytest.mark.parametrize("sampler", [sample_euler, sample_midpoint])
+def test_flow_samplers_keep_float32_when_the_model_answers_in_float64(sampler):
+    seen = []
+
+    def fn(x, t, y):
+        seen.append(x.dtype)
+        return np.ones(x.shape)  # float64
+
+    out = sampler(fn, (1, 1, 4, 4), np.zeros(1, dtype=int), 3, np.random.default_rng(0))
+    assert out.dtype == np.float32 and set(seen) == {np.dtype(np.float32)}
+
+
+@pytest.mark.parametrize("sampler", [sample_euler, sample_midpoint])
+def test_a_batch_of_one_and_a_single_step(sampler):
+    x_data = x0_batch(1)
+    out = sampler(flow_oracle(x_data), x_data.shape, np.zeros(1, dtype=int), 1, np.random.default_rng(2))
+    assert out.shape == (1, 1, 8, 8)
+    np.testing.assert_allclose(out, x_data, atol=1e-4)
+
+
+@pytest.mark.parametrize("steps", [1, 4, 7])
+def test_flow_samplers_match_closed_forms_for_a_time_only_velocity(steps):
+    # v = t^2 does not depend on x, so each scheme's sum is known: this pins the time grid and the midpoint formula
+    n, start = steps, np.ones((1, 1, 1, 1), dtype=np.float32)
+    rng = CountingRng(ones=True)
+    square = lambda x, t, y: np.full_like(x, (t[0] / TIME_SCALE) ** 2)  # noqa: E731
+    euler = sample_euler(square, start.shape, np.zeros(1, dtype=int), n, rng).item() - 1
+    mid = sample_midpoint(square, start.shape, np.zeros(1, dtype=int), n, CountingRng(ones=True)).item() - 1
+    assert euler == pytest.approx((n - 1) * (2 * n - 1) / (6 * n**2), abs=1e-6)
+    assert mid == pytest.approx(1 / 3 - 1 / (12 * n**2), abs=1e-6)  # trapezoid (Heun) would give 1/3 + 1/(6 n^2)
+
+
+@pytest.mark.parametrize("sampler", [sample_euler, sample_midpoint])
+def test_a_numpy_integer_step_count_gives_the_same_samples_as_an_int(sampler):
+    fn = lambda x, t, y: 0.3 * x + 0.1  # noqa: E731
+    run = lambda steps: sampler(fn, (2, 1, 4, 4), np.zeros(2, dtype=int), steps, np.random.default_rng(5))  # noqa: E731
+    np.testing.assert_array_equal(run(np.int64(50)), run(50))
+
+
+def test_a_model_that_edits_its_timesteps_in_place_cannot_corrupt_the_samplers():
+    def mutate(x, t, y):
+        t += 1
+        return np.zeros_like(x)
+
+    s = make_schedule(linear_betas(10))
+    y = np.zeros(1, dtype=int)
+    sample_ancestral(mutate, s, (1, 1, 4, 4), y, np.random.default_rng(0))
+    sample_ddim(mutate, s, (1, 1, 4, 4), y, 5, eta=1.0, rng=np.random.default_rng(0))
+    sample_euler(mutate, (1, 1, 4, 4), y, 3, np.random.default_rng(0))
+    sample_midpoint(mutate, (1, 1, 4, 4), y, 3, np.random.default_rng(0))

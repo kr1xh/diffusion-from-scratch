@@ -1,8 +1,10 @@
-"""DDIM and ancestral samplers for a noise-predicting model.
+"""DDIM and ancestral samplers for a noise-predicting model, and Euler and midpoint samplers for a flow model.
 
-A model is any function fn(x, t, y) -> eps, with x a float32 batch (B, C, H, W), t the (B,) integer schedule
-indices and y the (B,) integer labels. Time runs from index T - 1 (noise) down to 0 (data); index -1 stands for
-the clean image, where alpha_bar is 1.
+A model is any function fn(x, t, y) -> out, with x a float32 batch (B, C, H, W) and y the (B,) integer labels.
+Noise-predicting models get t as (B,) integer schedule indices and answer with eps. Time runs from index T - 1
+(noise) down to 0 (data); index -1 stands for the clean image, where alpha_bar is 1.
+Flow models get t as (B,) floats in [0, TIME_SCALE) and answer with the velocity. Flow time runs from 0 (noise)
+up to 1 (data).
 """
 
 import math
@@ -10,10 +12,15 @@ from collections.abc import Callable
 
 import numpy as np
 
-from scratchdiff.process import eps_from_x0, posterior, x0_from_eps
+from scratchdiff.process import TIME_SCALE, eps_from_x0, posterior, x0_from_eps
 from scratchdiff.schedule import Schedule
 
 ModelFn = Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]
+
+
+def _check_steps(steps, upper=None):
+    if isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or steps < 1 or (upper and steps > upper):
+        raise ValueError(f"steps must be an integer {f'in 1..{upper}' if upper else 'of at least 1'}, got {steps!r}")
 
 
 def ddim_timesteps(T: int, steps: int, kind: str = "linear") -> np.ndarray:
@@ -21,8 +28,7 @@ def ddim_timesteps(T: int, steps: int, kind: str = "linear") -> np.ndarray:
 
     The DDIM paper leaves the spacing open, so these two recipes are this project's own choice.
     """
-    if isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or steps < 1 or steps > T:
-        raise ValueError(f"steps must be an integer in 1..{T}, got {steps!r}")
+    _check_steps(steps, T)
     if kind not in ("linear", "quadratic"):
         raise ValueError(f"unknown timestep spacing {kind!r}, use 'linear' or 'quadratic'")
     if steps == 1:
@@ -76,13 +82,13 @@ def _start(shape, y, rng):
     return _labels(y, shape[0]), rng.standard_normal(shape).astype(np.float32), rng
 
 
-def _predict(model_fn, x, t, y):
-    eps = np.asarray(model_fn(x, np.full(len(x), t, dtype=np.int64), y))
-    if eps.shape != x.shape:
-        raise ValueError(f"model output has shape {eps.shape}, expected {x.shape}")
-    if not np.all(np.isfinite(eps)):
-        raise FloatingPointError(f"model returned non-finite values at step {t}")
-    return eps
+def _predict(model_fn, x, t, y, where):
+    out = np.asarray(model_fn(x, t.copy(), y))  # a fresh array per call, so a model that edits t in place cannot corrupt ours
+    if out.shape != x.shape:
+        raise ValueError(f"model output has shape {out.shape}, expected {x.shape}")
+    if not np.all(np.isfinite(out)):
+        raise FloatingPointError(f"model returned non-finite values at {where}")
+    return out
 
 
 def sample_ddim(model_fn: ModelFn, s: Schedule, shape, y, steps: int, eta: float = 0.0, rng=None, clip: bool = True,
@@ -93,7 +99,7 @@ def sample_ddim(model_fn: ModelFn, s: Schedule, shape, y, steps: int, eta: float
     y, x, rng = _start(shape, y, rng)
     for i in range(steps - 1, -1, -1):
         t, t_prev = int(ts[i]), int(ts[i - 1]) if i > 0 else -1
-        eps = _predict(model_fn, x, t, y)
+        eps = _predict(model_fn, x, np.full(len(x), t, dtype=np.int64), y, f"step {t}")
         noise = rng.standard_normal(x.shape).astype(np.float32) if eta > 0 and t_prev >= 0 else 0.0
         x = ddim_step(s, x, eps, t, t_prev, eta, noise, clip).astype(np.float32)
     return x
@@ -104,7 +110,7 @@ def sample_ancestral(model_fn: ModelFn, s: Schedule, shape, y, rng, clip: bool =
     y, x, rng = _start(shape, y, rng)
     for t in range(s.T - 1, -1, -1):
         steps = np.full(len(x), t, dtype=np.int64)
-        x0 = x0_from_eps(s, x, steps, _predict(model_fn, x, t, y))
+        x0 = x0_from_eps(s, x, steps, _predict(model_fn, x, steps, y, f"step {t}"))
         if clip:
             x0 = np.clip(x0, -1.0, 1.0)
         mean, var = posterior(s, x0, x, steps)
@@ -112,3 +118,34 @@ def sample_ancestral(model_fn: ModelFn, s: Schedule, shape, y, rng, clip: bool =
             mean = mean + np.sqrt(var) * rng.standard_normal(x.shape).astype(np.float32)
         x = mean.astype(np.float32)
     return x
+
+
+def _integrate(velocity_fn, shape, y, steps, rng, midpoint):
+    """Fixed-step flow from noise (time 0) to data (time 1). The model sees time * TIME_SCALE as floats."""
+    _check_steps(steps)
+    steps = int(steps)  # a NumPy integer would make h a float64 and widen the float32 update
+    h = 1.0 / steps
+    y, x, rng = _start(shape, y, rng)
+
+    def velocity(x, t):
+        return _predict(velocity_fn, x, np.full(len(x), t * TIME_SCALE), y, f"time {t:.4f}")
+
+    for k in range(steps):
+        t = k * h
+        if midpoint:
+            half = (x + (h / 2) * velocity(x, t)).astype(np.float32)
+            x = x + h * velocity(half, t + h / 2)
+        else:
+            x = x + h * velocity(x, t)
+        x = x.astype(np.float32)
+    return x
+
+
+def sample_euler(velocity_fn: ModelFn, shape, y, steps: int, rng) -> np.ndarray:
+    """Euler steps along the learned velocity: `steps` model calls."""
+    return _integrate(velocity_fn, shape, y, steps, rng, midpoint=False)
+
+
+def sample_midpoint(velocity_fn: ModelFn, shape, y, steps: int, rng) -> np.ndarray:
+    """Midpoint steps along the learned velocity: 2 * `steps` model calls."""
+    return _integrate(velocity_fn, shape, y, steps, rng, midpoint=True)
