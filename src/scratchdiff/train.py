@@ -6,6 +6,7 @@ shadows, the optimiser moments and the state of every random stream, so a resume
 was never stopped. Steps are counted from 0: step i is the (i + 1)th update.
 """
 
+import io
 import json
 import math
 import os
@@ -25,6 +26,7 @@ from scratchdiff.schedule import Schedule, cosine_betas, linear_betas, make_sche
 from scratchgpt.optim import AdamW, clip_grad_norm, cosine_lr
 
 T = 1000
+REPLACE_TRIES = 10
 STREAMS = ("init", "data", "noise", "labels")
 OBJECTIVES, SCHEDULES = ("eps", "flow"), ("linear", "cosine")
 
@@ -38,7 +40,10 @@ def _int(name, v, low):
 def _float(name, v, low, high=math.inf, open_low=False):
     if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
         raise ValueError(f"{name} must be a number, got {v!r}")
-    v = float(v)
+    try:
+        v = float(v)
+    except OverflowError:  # an int too big for a float
+        raise ValueError(f"{name} is too large to be a float") from None
     if not math.isfinite(v) or v < low or v > high or (open_low and v == low):
         raise ValueError(f"{name} must be finite and in {'(' if open_low else '['}{low}, {high}], got {v!r}")
     return v
@@ -83,7 +88,7 @@ class TrainConfig:
             object.__setattr__(self, k, v)  # plain Python numbers, so the config always serialises
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), sort_keys=True)
+        return json.dumps(asdict(self), sort_keys=True, default=int)  # default=int: NumPy ints in the model config
 
     @classmethod
     def from_json(cls, text: str) -> "TrainConfig":
@@ -113,7 +118,7 @@ class Streams:
                 g = getattr(self, n) if apply else np.random.Generator(np.random.PCG64())
                 try:
                     g.bit_generator.state = d[n]
-                except (TypeError, ValueError, KeyError) as e:
+                except (TypeError, ValueError, KeyError, OverflowError) as e:
                     raise ValueError(f"stream state for {n} is not valid: {e}") from e
 
 
@@ -169,13 +174,25 @@ def _fresh(cfg: TrainConfig, step=0, last_loss=math.nan) -> _Run:
     return _Run(cfg, streams, model, {d: EMA(model, d) for d in cfg.ema_decays}, opt, step, last_loss)
 
 
+def _replace(src: Path, dst: Path) -> None:
+    """os.replace, retried a few times: on Windows a scanner or a viewer holding the destination open makes it fail."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
 def _write_text(path: Path, text: str) -> None:
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    _replace(tmp, path)
 
 
 def _save(path: Path, run: _Run) -> None:
@@ -193,13 +210,20 @@ def _save(path: Path, run: _Run) -> None:
         np.savez(f, **arrays)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    _replace(tmp, path)
+
+
+def _array(z, key: str, like: np.ndarray) -> np.ndarray:
+    a = z[key]
+    if a.shape != like.shape or a.dtype != like.dtype or not np.isfinite(a).all():
+        raise ValueError(f"{key} must be a finite {like.dtype} array of shape {like.shape}")
+    return a
 
 
 def _restore(path: Path, expect: TrainConfig | None) -> _Run:
     """Read a checkpoint into fresh objects. The file is only read, and nothing is returned unless all of it checks out."""
     try:
-        with np.load(path, allow_pickle=False) as z:
+        with np.load(io.BytesIO(path.read_bytes()), allow_pickle=False) as z:  # read once, so no handle stays open
             info = json.loads(str(z["meta"]))
             cfg = TrainConfig.from_json(info["config"])
             if expect is not None and cfg != expect:
@@ -207,25 +231,36 @@ def _restore(path: Path, expect: TrainConfig | None) -> _Run:
             run = _fresh(cfg, _int("step", info["step"], 0), float(info["last_loss"]))
             if run.step > cfg.steps:
                 raise ValueError(f"step {run.step} is beyond the {cfg.steps} steps of the run")
-            names = [k for k, _ in run.model.named_parameters()]
-            run.model.load_state_dict({k: z[f"model/{k}"] for k in names})
-            if len(info["ema_n"]) != len(run.emas) or len(info["opt_t"]) != len(names):
+            params = dict(run.model.named_parameters())
+            prefixes = ["model", "adam_m", "adam_v", *(f"ema{i}" for i in range(len(run.emas)))]
+            if set(z.files) != {"meta"} | {f"{p}/{k}" for p in prefixes for k in params}:
+                raise ValueError("the checkpoint holds the wrong set of arrays")
+            ema_n = [_int("ema counter", n, 0) for n in info["ema_n"]]
+            opt_t = [_int("optimiser counter", n, 0) for n in info["opt_t"]]
+            if len(ema_n) != len(run.emas) or len(opt_t) != len(params):
                 raise ValueError("the EMA or optimiser counters do not match the model")
-            for i, ema in enumerate(run.emas.values()):
-                ema.load({"n": _int("ema counter", info["ema_n"][i], 0), "shadow": {k: z[f"ema{i}/{k}"] for k in names}})
-            for i, k in enumerate(names):
-                for moments, key in ((run.opt.m, f"adam_m/{k}"), (run.opt.v, f"adam_v/{k}")):
-                    got = z[key]
-                    if got.shape != moments[i].shape:
-                        raise ValueError(f"{key} has shape {got.shape}, expected {moments[i].shape}")
-                    moments[i] = np.array(got, dtype=moments[i].dtype)
-            run.opt.t = [_int("optimiser counter", n, 0) for n in info["opt_t"]]
+            if any(n != run.step for n in ema_n) or any(t > run.step for t in opt_t):
+                raise ValueError("the EMA or optimiser counters do not match the step")
+            run.model.load_state_dict({k: _array(z, f"model/{k}", p.data) for k, p in params.items()})
+            for i, (ema, n) in enumerate(zip(run.emas.values(), ema_n)):
+                ema.load({"n": n, "shadow": {k: _array(z, f"ema{i}/{k}", p.data) for k, p in params.items()}})
+            for i, k in enumerate(params):
+                run.opt.m[i] = _array(z, f"adam_m/{k}", run.opt.m[i])
+                run.opt.v[i] = _array(z, f"adam_v/{k}", run.opt.v[i])
+            run.opt.t = opt_t
             run.streams.set_state(info["streams"])
             return run
     except _Differs:
         raise
     except Exception as e:
         raise ValueError(f"unreadable checkpoint {path}: {e}") from e
+
+
+def _require_finite(model: DiT, emas: dict, step: int) -> None:
+    """A checkpoint with NaN or infinite weights would replace the last good one, so refuse to write it."""
+    arrays = [p.data for p in model.parameters()] + [s for e in emas.values() for s in e.shadow.values()]
+    if not all(np.isfinite(a).all() for a in arrays):
+        raise FloatingPointError(f"the weights are not finite after step {step}")
 
 
 def _cut_log(path: Path, keep_before: int) -> None:
@@ -263,7 +298,10 @@ def _check_data(cfg: TrainConfig, x, y):
 
 def train(cfg: TrainConfig, x_train: np.ndarray, y_train: np.ndarray, run_dir: Path,
           on_step: Callable[[int, float], None] | None = None) -> TrainResult:
-    """Train for cfg.steps updates, or carry on from run_dir/ckpt.npz. `on_step(i, loss)` runs after step i is complete."""
+    """Train for cfg.steps updates, or carry on from run_dir/ckpt.npz. `on_step(i, loss)` runs after step i is complete.
+
+    The logged `seconds` count from the start of this call, so they restart at 0 after a resume.
+    """
     x, y = _check_data(cfg, x_train, y_train)
     run_dir = Path(run_dir)
     ckpt, log = run_dir / "ckpt.npz", run_dir / "log.jsonl"
@@ -294,7 +332,10 @@ def train(cfg: TrainConfig, x_train: np.ndarray, y_train: np.ndarray, run_dir: P
             row = {"step": step, "loss": last_loss, "lr": lr, "grad_norm": grad_norm, "seconds": time.monotonic() - t0}
             with open(log, "a", encoding="utf-8", newline="\n") as f:  # LF on every platform, like _write_text
                 f.write(json.dumps(row) + "\n")
+                f.flush()
+                os.fsync(f.fileno())  # so a checkpoint is never durable while the rows before it are lost
         if done % cfg.ckpt_every == 0 or last:
+            _require_finite(model, emas, step)
             _save(ckpt, run._replace(step=done, last_loss=last_loss))
         if on_step is not None:
             on_step(step, last_loss)

@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from scratchdiff import train as train_mod
+from scratchdiff.ema import EMA
 from scratchdiff.nn import DiT, DiTConfig
 from scratchdiff.process import TIME_SCALE, flow_path, q_sample
 from scratchdiff.schedule import cosine_betas, linear_betas, make_schedule
@@ -92,8 +93,32 @@ def test_a_list_of_decays_becomes_a_tuple():
     dict(seed=-1), dict(seed=True), dict(ckpt_every=0), dict(log_every=0), dict(model="tiny"),
 ])
 def test_a_bad_config_is_refused(change):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be"):  # every check of ours says "must be", numpy's own errors do not
         replace(TINY, **change)
+
+
+def test_a_number_too_large_for_a_float_is_a_value_error():
+    for field in ("lr", "clip", "weight_decay", "p_uncond"):
+        with pytest.raises(ValueError, match="too large to be a float"):
+            replace(TINY, **{field: 10**400})
+    with pytest.raises(ValueError, match="too large to be a float"):
+        replace(TINY, ema_decays=(10**400,))
+    text = TINY.to_json().replace('"lr": 0.002', '"lr": 1' + "0" * 400)
+    assert text != TINY.to_json()
+    with pytest.raises(ValueError, match="training config"):
+        TrainConfig.from_json(text)
+
+
+def test_numpy_integers_in_the_model_config_serialise(tmp_path):
+    x, y = problem()
+    m = TINY.model
+    model = DiTConfig(image_size=np.int64(m.image_size), patch=np.int64(m.patch), channels=np.int32(m.channels),
+                      d_model=np.int64(m.d_model), n_layer=np.int64(m.n_layer), n_head=np.int64(m.n_head),
+                      n_classes=np.int64(m.n_classes))
+    cfg = replace(TINY, model=model, steps=1, ckpt_every=1)
+    assert TrainConfig.from_json(cfg.to_json()) == cfg
+    train(cfg, x, y, tmp_path / "run")
+    assert meta(tmp_path / "run")["step"] == 1
 
 
 def test_the_edges_of_the_config_are_allowed():
@@ -149,7 +174,8 @@ def test_a_bad_state_for_one_stream_changes_none_of_them():
     for g in (donor.init, donor.data, donor.noise, donor.labels):
         g.random(3)
     before = s.state()
-    for bad in (1, {}, {**donor.state()["noise"], "bit_generator": "MT19937"}):
+    huge = {**donor.state()["noise"], "state": {"state": 2**200, "inc": 1}}  # too big for the C integer: OverflowError
+    for bad in (1, {}, {**donor.state()["noise"], "bit_generator": "MT19937"}, huge):
         state = {**donor.state(), "noise": bad}  # init and data are fine, the third one is not
         with pytest.raises(ValueError, match="stream state for noise is not valid"):
             s.set_state(state)
@@ -242,9 +268,10 @@ def test_a_batch_of_one_works_for_both_objectives():
 # train
 
 
-def test_loss_goes_down_on_a_tiny_problem(tmp_path):
+@pytest.mark.parametrize("objective", ["eps", "flow"])
+def test_loss_goes_down_on_a_tiny_problem(tmp_path, objective):
     x, y = problem()
-    cfg = replace(TINY, steps=60, batch_size=8, lr=3e-3, warmup=5, ckpt_every=60, ema_decays=(0.9,))
+    cfg = replace(TINY, objective=objective, steps=60, batch_size=8, lr=3e-3, warmup=5, ckpt_every=60, ema_decays=(0.9,))
     train(cfg, x, y, tmp_path / "run")
     losses = [r["loss"] for r in rows(tmp_path / "run")]
     assert len(losses) == 60 and np.mean(losses[-10:]) < np.mean(losses[:10])
@@ -258,18 +285,21 @@ def test_resume_equals_an_uninterrupted_run(tmp_path, kill):
         train(TINY, x, y, tmp_path / "b", on_step=kill_at(kill))
     b = train(TINY, x, y, tmp_path / "b")
     assert_same(a, b)
-    key =lambda r: (r["step"], r["loss"], r["lr"], r["grad_norm"])  # noqa: E731
+    key = lambda r: (r["step"], r["loss"], r["lr"], r["grad_norm"])  # noqa: E731
     assert [r["step"] for r in rows(tmp_path / "b")] == list(range(10))  # contiguous, no repeats
     assert [key(r) for r in rows(tmp_path / "b")] == [key(r) for r in rows(tmp_path / "a")]
 
 
-def test_a_run_can_be_killed_twice(tmp_path):
+def test_a_resumed_run_can_be_killed_again(tmp_path):
     x, y = problem()
-    a = train(TINY, x, y, tmp_path / "a")
-    for kill in (2, 6):
+    cfg = replace(TINY, ckpt_every=3)  # checkpoints after steps 2, 5, 8 and 9
+    a = train(cfg, x, y, tmp_path / "a")
+    for kill in (3, 7):  # the first kill leaves the step-3 checkpoint, the second one starts from it
         with pytest.raises(KillRun):
-            train(TINY, x, y, tmp_path / "b", on_step=kill_at(kill))
-    assert_same(a, train(TINY, x, y, tmp_path / "b"))
+            train(cfg, x, y, tmp_path / "b", on_step=kill_at(kill))
+        assert meta(tmp_path / "b")["step"] == (3 if kill == 3 else 6)
+    assert_same(a, train(cfg, x, y, tmp_path / "b"))
+    assert [r["step"] for r in rows(tmp_path / "b")] == list(range(10))
 
 
 def test_a_run_killed_in_the_middle_of_writing_the_checkpoint_resumes(tmp_path, monkeypatch):
@@ -353,9 +383,19 @@ def damaged(run, kind):
         elif kind == "pickled meta":
             arrays["meta"] = np.array(str(arrays["meta"]), dtype=object)  # np.load must refuse pickles
         elif kind in ("bad step", "negative step", "step is text", "bad counters", "bad ema counters", "bad stream state",
-                      "bad config", "negative ema counter", "negative opt counter"):
+                      "bad config", "negative ema counter", "negative opt counter", "ema counter ahead",
+                      "ema counter behind", "opt counter ahead", "step beyond the end"):
             m = json.loads(str(arrays["meta"]))
-            if kind == "negative ema counter":
+            if kind == "step beyond the end":
+                m["step"] = 99  # the counters agree with it, so only the step itself gives it away
+                m["ema_n"] = [99] * len(m["ema_n"])
+            elif kind == "ema counter ahead":
+                m["ema_n"] = [m["step"] + 1] * len(m["ema_n"])
+            elif kind == "ema counter behind":
+                m["ema_n"] = [0] * len(m["ema_n"])
+            elif kind == "opt counter ahead":
+                m["opt_t"] = [m["step"] + 1] + m["opt_t"][1:]
+            elif kind == "negative ema counter":
                 m["ema_n"] = [-1] * len(m["ema_n"])
             elif kind == "negative opt counter":
                 m["opt_t"] = [-1] + m["opt_t"][1:]
@@ -374,11 +414,19 @@ def damaged(run, kind):
             else:
                 m["config"] = "{}"
             arrays["meta"] = np.array(json.dumps(m))
+        elif kind == "extra array":
+            arrays["model/extra"] = np.zeros(1, dtype=np.float32)
         else:
-            k = next(k for k in arrays if k.startswith({"missing moment": "adam_v/", "missing ema": "ema1/",
-                                                        "wrong moment shape": "adam_m/", "wrong ema shape": "ema0/"}[kind]))
+            prefix = {"missing moment": "adam_v/", "missing ema": "ema1/", "wrong moment shape": "adam_m/",
+                      "wrong ema shape": "ema0/", "model dtype": "model/", "model nan": "model/", "ema nan": "ema0/",
+                      "moment nan": "adam_v/"}[kind]
+            k = next(k for k in arrays if k.startswith(prefix))
             if kind.startswith("missing"):
                 del arrays[k]
+            elif kind == "model dtype":
+                arrays[k] = arrays[k].astype(np.float64)
+            elif kind.endswith("nan"):
+                arrays[k] = np.full_like(arrays[k], np.nan)
             else:
                 arrays[k] = np.zeros(arrays[k].shape + (1,), dtype=arrays[k].dtype)
         with open(path, "wb") as f:
@@ -388,7 +436,8 @@ def damaged(run, kind):
 KINDS = ["truncated", "empty", "garbage", "flipped byte", "no meta", "missing array", "wrong shape", "bad meta", "bad step",
          "bad counters", "meta not an object", "pickled meta", "negative step", "step is text", "bad ema counters",
          "bad stream state", "bad config", "missing moment", "missing ema", "wrong moment shape", "wrong ema shape",
-         "negative ema counter", "negative opt counter"]
+         "negative ema counter", "negative opt counter", "ema counter ahead", "ema counter behind", "opt counter ahead",
+         "extra array", "model dtype", "model nan", "ema nan", "moment nan", "step beyond the end"]
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -399,9 +448,9 @@ def test_a_corrupt_checkpoint_raises_and_is_not_touched(tmp_path, kind):
         train(TINY, x, y, run, on_step=kill_at(6))
     damaged(run, kind)
     before, log = (run / "ckpt.npz").read_bytes(), (run / "log.jsonl").read_bytes()
-    with pytest.raises(ValueError, match="checkpoint"):
+    with pytest.raises(ValueError, match="unreadable checkpoint"):
         train(TINY, x, y, run)
-    with pytest.raises(ValueError, match="checkpoint"):
+    with pytest.raises(ValueError, match="unreadable checkpoint"):
         load_run(run)
     assert (run / "ckpt.npz").read_bytes() == before and (run / "log.jsonl").read_bytes() == log  # nothing was cut or rewritten
 
@@ -452,7 +501,7 @@ def test_a_non_finite_loss_stops_before_the_update_and_the_checkpoint(tmp_path, 
     def poisoned(pred, target):
         loss = real(pred, target)
         calls.append(1)
-        return loss * float("nan") if len(calls) == 8 else loss  # the eighth step, index 7
+        return loss * float("nan") if len(calls) == 10 else loss  # the tenth step, index 9: a checkpoint step
 
     def hook(i, loss):
         if i == 4:
@@ -460,9 +509,9 @@ def test_a_non_finite_loss_stops_before_the_update_and_the_checkpoint(tmp_path, 
 
     monkeypatch.setattr(train_mod, "AdamW", Counting)
     monkeypatch.setattr(train_mod, "mse", poisoned)
-    with pytest.raises(FloatingPointError, match="the loss is nan at step 7"):
+    with pytest.raises(FloatingPointError, match="the loss is nan at step 9"):
         train(TINY, x, y, run, on_step=hook)
-    assert Counting.updates == 7  # steps 0..6 updated, the failing one did not
+    assert Counting.updates == 9  # steps 0..8 updated, the failing one did not
     assert (run / "ckpt.npz").read_bytes() == snap["ckpt"] and meta(run)["step"] == 5  # the last good checkpoint stays
     assert load_run(run).model is not None
 
@@ -475,18 +524,24 @@ def test_a_non_finite_gradient_stops_before_the_update(tmp_path, monkeypatch):
     def bad_norm(params, max_norm):
         real(params, max_norm)
         calls.append(1)
-        return float("nan") if len(calls) == 3 else 1.0
+        return float("nan") if len(calls) == 10 else 1.0  # the tenth step, index 9: a checkpoint step
 
     class Counting(AdamW):
         def step(self):
             updates.append(1)
             super().step()
 
+    snap, run = {}, tmp_path / "run"
+
+    def hook(i, loss):
+        if i == 4:
+            snap["ckpt"] = (run / "ckpt.npz").read_bytes()
+
     monkeypatch.setattr(train_mod, "clip_grad_norm", bad_norm)
     monkeypatch.setattr(train_mod, "AdamW", Counting)
-    with pytest.raises(FloatingPointError, match="the gradient norm is nan at step 2"):
-        train(TINY, x, y, tmp_path / "run")
-    assert len(updates) == 2 and not (tmp_path / "run" / "ckpt.npz").exists()
+    with pytest.raises(FloatingPointError, match="the gradient norm is nan at step 9"):
+        train(TINY, x, y, run, on_step=hook)
+    assert len(updates) == 9 and (run / "ckpt.npz").read_bytes() == snap["ckpt"] and meta(run)["step"] == 5
 
 
 def test_a_huge_learning_rate_is_caught_not_checkpointed(tmp_path):
@@ -494,6 +549,104 @@ def test_a_huge_learning_rate_is_caught_not_checkpointed(tmp_path):
     with np.errstate(all="ignore"), pytest.raises(FloatingPointError):
         train(replace(TINY, lr=1e30), x, y, tmp_path / "run")
     assert not (tmp_path / "run" / "ckpt.npz").exists()
+
+
+def test_weights_that_overflow_are_not_checkpointed(tmp_path):
+    x, y = problem()
+    with np.errstate(all="ignore"), pytest.raises(FloatingPointError, match="the weights are not finite after step 0"):
+        train(replace(TINY, lr=1e300, steps=1, ckpt_every=1), x, y, tmp_path / "run")
+    assert not (tmp_path / "run" / "ckpt.npz").exists()
+
+
+@pytest.mark.parametrize("target", ["weights", "ema"])
+def test_poisoned_weights_never_replace_the_last_good_checkpoint(tmp_path, monkeypatch, target):
+    x, y = problem()
+    run, snap, calls = tmp_path / "run", {}, []
+    cfg = replace(TINY, ema_decays=()) if target == "weights" else TINY  # with EMAs on, a NaN weight reaches them too
+
+    class PoisonedAdamW(AdamW):
+        def step(self):
+            super().step()
+            calls.append(1)
+            if len(calls) == 10:  # the update of step 9, which is a checkpoint step
+                self.params[0].data[...] = np.nan
+
+    class PoisonedEMA(EMA):
+        def update(self):
+            super().update()
+            calls.append(1)
+            if len(calls) == 19:  # two EMAs: the first one's update of step 9
+                next(iter(self.shadow.values()))[...] = np.nan
+
+    monkeypatch.setattr(train_mod, "AdamW" if target == "weights" else "EMA", PoisonedAdamW if target == "weights" else PoisonedEMA)
+
+    def hook(i, loss):
+        if i == 4:
+            snap["ckpt"] = (run / "ckpt.npz").read_bytes()
+
+    with pytest.raises(FloatingPointError, match="the weights are not finite after step 9"):
+        train(cfg, x, y, run, on_step=hook)
+    assert (run / "ckpt.npz").read_bytes() == snap["ckpt"] and meta(run)["step"] == 5
+    assert [r["step"] for r in rows(run)] == list(range(10))  # the log row of the failed step was written, the checkpoint was not
+
+
+@pytest.mark.parametrize("tmp_name", ["ckpt.npz.tmp", "config.json.tmp"])
+def test_a_locked_file_is_retried(tmp_path, monkeypatch, tmp_name):
+    x, y = problem()
+    a = train(TINY, x, y, tmp_path / "a")
+    real, failures, sleeps = os.replace, [], []
+
+    def flaky(src, dst):
+        if str(src).endswith(tmp_name) and len(failures) < 3:
+            failures.append(1)
+            raise PermissionError("locked")  # what Windows says while a scanner has the file open
+        return real(src, dst)
+
+    monkeypatch.setattr(train_mod.os, "replace", flaky)
+    monkeypatch.setattr(train_mod.time, "sleep", sleeps.append)
+    assert_same(a, train(TINY, x, y, tmp_path / "b"))
+    assert len(failures) == 3 and len(sleeps) == 3 and sleeps == sorted(sleeps) and min(sleeps) > 0
+
+
+def test_the_checkpoint_file_is_not_held_open_while_the_model_is_built(tmp_path, monkeypatch):
+    # Windows refuses os.replace onto a file that is open, other systems never do: this guards the Windows case.
+    x, y = problem()
+    run, real, done = tmp_path / "run", train_mod._fresh, []
+    with pytest.raises(KillRun):
+        train(TINY, x, y, run, on_step=kill_at(6))
+
+    def fresh(*args, **kwargs):
+        if not done:  # the first call is the one inside _restore, after the file was read
+            done.append(1)
+            (run / "other").write_bytes(b"x")
+            os.replace(run / "other", run / "ckpt.npz")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(train_mod, "_fresh", fresh)
+    result = train(TINY, x, y, run)
+    assert done and meta(run)["step"] == 10 and result.last_loss == rows(run)[-1]["loss"]
+    assert [r["step"] for r in rows(run)] == list(range(10))
+
+
+def test_a_checkpoint_that_stays_locked_raises_after_a_few_tries(tmp_path, monkeypatch):
+    x, y = problem()
+    a = train(TINY, x, y, tmp_path / "a")
+    real, attempts, sleeps, run = os.replace, [], [], tmp_path / "run"
+
+    def locked(src, dst):
+        if str(src).endswith("ckpt.npz.tmp"):
+            attempts.append(1)
+            raise PermissionError("locked")
+        return real(src, dst)
+
+    monkeypatch.setattr(train_mod.os, "replace", locked)
+    monkeypatch.setattr(train_mod.time, "sleep", sleeps.append)
+    with pytest.raises(PermissionError, match="locked"):
+        train(TINY, x, y, run)
+    assert len(attempts) == train_mod.REPLACE_TRIES and len(sleeps) == train_mod.REPLACE_TRIES - 1
+    monkeypatch.undo()
+    assert_same(a, train(TINY, x, y, run))  # the failed write left nothing that stops a rerun
+    assert [r["step"] for r in rows(run)] == list(range(10))
 
 
 def test_the_optimiser_and_the_clip_get_the_configured_values(tmp_path, monkeypatch):
@@ -585,6 +738,7 @@ def test_the_checkpoint_is_synced_before_it_replaces_the_old_one(tmp_path, monke
     train(TINY, x, y, tmp_path / "run")
     assert all(events[i - 1] == ("fsync", "") for i, e in enumerate(events) if e[0] == "replace"), events
     assert sorted(n for kind, n in events if kind == "replace") == ["ckpt.npz.tmp", "ckpt.npz.tmp", "config.json.tmp"]
+    assert sum(1 for kind, _ in events if kind == "fsync") == 13  # the config, ten log rows and two checkpoints
 
 
 @pytest.mark.parametrize("bad", [
@@ -636,6 +790,19 @@ def test_bad_data_is_rejected_up_front(tmp_path, bad):
     with pytest.raises(ValueError, match=own):  # our own message, not whatever NumPy raises first
         train(TINY, x, y, tmp_path / "run", on_step=lambda i, loss: calls.append(i))
     assert calls == [] and not (tmp_path / "run").exists()  # nothing was created
+
+
+def test_bad_labels_leave_an_existing_run_untouched(tmp_path):
+    x, y = problem()
+    run = tmp_path / "run"
+    with pytest.raises(KillRun):
+        train(TINY, x, y, run, on_step=kill_at(6))
+    before = {p.name: p.read_bytes() for p in run.iterdir()}
+    bad = y.copy()
+    bad[0] = -1
+    with pytest.raises(ValueError, match="labels must lie in"):
+        train(TINY, x, bad, run)
+    assert {p.name: p.read_bytes() for p in run.iterdir()} == before
 
 
 def test_the_label_error_names_the_range(tmp_path):
