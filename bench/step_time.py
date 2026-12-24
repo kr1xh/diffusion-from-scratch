@@ -1,7 +1,7 @@
 """Time one training step: noise, forward, loss, backward, AdamW, EMA.
 
-The noise schedule arrives later, so the step uses random timesteps, an epsilon target
-and a mean squared error on the DiT output. The cost is what matters here, not the loss.
+The step uses random timesteps, an epsilon target and a mean squared error on the DiT
+output instead of the real data pipeline. The cost is what matters here, not the loss.
 """
 
 import argparse
