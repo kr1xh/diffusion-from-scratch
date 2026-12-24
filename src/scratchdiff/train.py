@@ -100,6 +100,11 @@ class TrainConfig:
             raise ValueError(f"not a valid training config: {e}") from e
 
 
+def schedule_for(cfg: TrainConfig) -> Schedule | None:
+    """The noise schedule a run trains and samples with: none for the flow objective."""
+    return None if cfg.objective == "flow" else make_schedule((linear_betas if cfg.schedule == "linear" else cosine_betas)(T))
+
+
 class Streams:
     """Four independent random streams, so the data order never depends on the model size or the noise."""
 
@@ -153,6 +158,7 @@ class TrainResult:
     model: DiT
     emas: dict[float, EMA]
     last_loss: float
+    config: TrainConfig
 
 
 class _Run(NamedTuple):
@@ -312,7 +318,7 @@ def train(cfg: TrainConfig, x_train: np.ndarray, y_train: np.ndarray, run_dir: P
     _write_text(run_dir / "config.json", cfg.to_json())
     _cut_log(log, run.step)
     _, _, model, emas, opt, start, last_loss = run
-    s = None if cfg.objective == "flow" else make_schedule((linear_betas if cfg.schedule == "linear" else cosine_betas)(T))
+    s = schedule_for(cfg)
     params, t0 = model.parameters(), time.monotonic()
     for step in range(start, cfg.steps):
         batch = draw_batch(cfg, s, run.streams, x, y)
@@ -341,7 +347,7 @@ def train(cfg: TrainConfig, x_train: np.ndarray, y_train: np.ndarray, run_dir: P
             _save(ckpt, run._replace(step=done, last_loss=last_loss))
         if on_step is not None:
             on_step(step, last_loss)
-    return TrainResult(model, emas, last_loss)
+    return TrainResult(model, emas, last_loss, cfg)
 
 
 def load_run(run_dir: Path) -> TrainResult:
@@ -350,4 +356,4 @@ def load_run(run_dir: Path) -> TrainResult:
     if not path.exists():
         raise FileNotFoundError(f"no checkpoint at {path}")
     run = _restore(path, None)
-    return TrainResult(run.model, run.emas, run.last_loss)
+    return TrainResult(run.model, run.emas, run.last_loss, run.cfg)
