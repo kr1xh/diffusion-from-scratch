@@ -43,6 +43,14 @@ def test_timesteps_basic():
     assert ddim_timesteps(1000, 50).dtype.kind == "i"
 
 
+@pytest.mark.parametrize("name", ["linear", "quadratic"])
+def test_the_spacing_name_is_compared_by_value(name):
+    # a name built at run time, as a command-line argument is, is a different string object from the literal
+    built = "".join(list(name))
+    np.testing.assert_array_equal(ddim_timesteps(100, 5, built), ddim_timesteps(100, 5, name))
+    assert not np.array_equal(ddim_timesteps(100, 5, "linear"), ddim_timesteps(100, 5, "quadratic"))
+
+
 @pytest.mark.parametrize(
     "T,steps,kind", [(1000, 0, "linear"), (1000, -3, "linear"), (10, 11, "linear"), (1000, 1000, "quadratic"), (10, 5, "cubic")]
 )
@@ -85,6 +93,12 @@ def test_ddim_sigma_at_eta_1_equals_the_ddpm_posterior_variance():
     assert ddim_sigma(s, 0, -1, 1.0) == 0
 
 
+@pytest.mark.parametrize("eta", [0.0, 0.5, 1.0])
+def test_ddim_sigma_is_zero_on_the_last_step_from_any_timestep(eta):
+    # t_prev = -1 is the clean image, where alpha_bar is 1 and no noise is left to add
+    np.testing.assert_array_equal(ddim_sigma(S100, np.array([1, 50, 99]), np.array([-1, -1, -1]), eta), 0.0)
+
+
 def test_ddim_sigma_is_zero_at_eta_0_and_scales_with_eta():
     assert ddim_sigma(S100, 50, 49, 0.0) == 0
     np.testing.assert_allclose(ddim_sigma(S100, 50, 20, 0.5), 0.5 * ddim_sigma(S100, 50, 20, 1.0))
@@ -95,7 +109,7 @@ def test_more_timesteps_than_the_schedule_names_the_limit():
         ddim_timesteps(10, 11)
 
 
-@pytest.mark.parametrize("t,t_prev,eta", [(5.0, 3, 1.0), (5, 3.0, 1.0), (5, 5, 1.0), (5, 6, 1.0), (5, -2, 1.0), (100, 3, 1.0), (-1, -1, 1.0), (5, 3, -0.1), (5, 3, 1.5)])
+@pytest.mark.parametrize("t,t_prev,eta", [(5.0, 3, 1.0), (5, 3.0, 1.0), (5, 5, 1.0), (5, 6, 1.0), (5, -2, 1.0), (100, 3, 1.0), (150, 3, 1.0), (-1, -1, 1.0), (5, 3, -0.1), (5, 3, 1.5)])
 def test_ddim_sigma_rejects_bad_arguments(t, t_prev, eta):
     with pytest.raises(ValueError):
         ddim_sigma(S100, t, t_prev, eta)
@@ -169,13 +183,15 @@ def test_the_model_sees_float32_images_integer_steps_and_labels():
 
 
 class CountingRng:
-    """A generator wrapper that counts draws and can replace them by ones."""
+    """A generator wrapper that counts draws and can replace them by ones or by a constant."""
 
-    def __init__(self, ones=False):
-        self.inner, self.draws, self.ones = np.random.default_rng(0), 0, ones
+    def __init__(self, ones=False, fill=None):
+        self.inner, self.draws, self.ones, self.fill = np.random.default_rng(0), 0, ones, fill
 
     def standard_normal(self, shape):
         self.draws += 1
+        if self.fill is not None:
+            return np.full(shape, self.fill)
         return np.ones(shape) if self.ones else self.inner.standard_normal(shape)
 
 
@@ -192,13 +208,14 @@ def test_ancestral_draws_one_noise_per_step_except_the_last():
     assert rng.draws == S100.T
 
 
-def test_ancestral_noise_is_scaled_by_the_posterior_standard_deviation():
+@pytest.mark.parametrize("c", [1.0, 2.0, -0.5])
+def test_ancestral_noise_is_scaled_by_the_posterior_standard_deviation(c):
     s = make_schedule(linear_betas(3))
-    out = sample_ancestral(lambda x, t, y: np.zeros_like(x), s, (1, 1, 2, 2), np.zeros(1, dtype=int), CountingRng(ones=True), clip=False)
-    x = np.ones((1, 1, 2, 2))  # the start, since the stub returns ones
+    out = sample_ancestral(lambda x, t, y: np.zeros_like(x), s, (1, 1, 2, 2), np.zeros(1, dtype=int), CountingRng(fill=c), clip=False)
+    x = np.full((1, 1, 2, 2), c)  # the start, since the stub returns c everywhere
     for t in (2, 1, 0):
         mean, var = posterior(s, x0_from_eps(s, x, np.array([t]), np.zeros_like(x)), x, np.array([t]))
-        x = mean + (np.sqrt(var) if t > 0 else 0)
+        x = mean + (c * np.sqrt(var) if t > 0 else 0)
     np.testing.assert_allclose(out, x, atol=1e-5)
 
 
@@ -222,8 +239,10 @@ def test_ddim_calls_the_model_once_per_step_and_ancestral_once_per_schedule_step
     assert calls == list(range(99, -1, -1))
 
 
-def test_clipping_bounds_the_output():
-    huge = lambda x, t, y: np.full_like(x, 1e6)  # noqa: E731
+@pytest.mark.parametrize("scale", [1e6, -1e6])
+def test_clipping_bounds_the_output(scale):
+    # the two signs push the clean-image estimate far below and far above the data range
+    huge = lambda x, t, y: np.full_like(x, scale)  # noqa: E731
     y = np.zeros(2, dtype=int)
     for out in (
         sample_ddim(huge, S100, (2, 1, 4, 4), y, 10, eta=1.0, rng=np.random.default_rng(0)),
@@ -262,7 +281,10 @@ def test_batch_of_one():
 
 def test_labels_must_be_one_integer_per_sample():
     fn = lambda x, t, y: np.zeros_like(x)  # noqa: E731
-    for y in (np.zeros(3, dtype=int), np.zeros((2, 1), dtype=int), np.zeros(2), np.array([True, False])):
+    wrong = (
+        np.zeros(3, dtype=int), np.zeros(1, dtype=int), np.array(0), np.zeros((2, 1), dtype=int), np.zeros(2), np.array([True, False]),
+    )
+    for y in wrong:
         with pytest.raises(ValueError, match="labels"):
             sample_ddim(fn, S100, (2, 1, 4, 4), y, 3, rng=np.random.default_rng(0))
         with pytest.raises(ValueError, match="labels"):
@@ -275,12 +297,23 @@ def test_more_steps_than_the_schedule_is_rejected():
         sample_ddim(fn, S100, (1, 1, 4, 4), np.zeros(1, dtype=int), 101, rng=np.random.default_rng(0))
 
 
-def test_a_model_with_the_wrong_output_shape_is_rejected():
-    fn = lambda x, t, y: np.zeros((1, 1, 4, 4), dtype=np.float32)  # noqa: E731
+@pytest.mark.parametrize("wrong", [(1, 1, 4, 4), (3, 1, 4, 4), (2, 1, 4, 3), (2, 1, 4, 5), (2, 1, 4, 4, 1)])
+def test_a_model_with_the_wrong_output_shape_is_rejected(wrong):
+    # smaller, larger and with an extra axis, so the check cannot depend on how the shapes compare
+    fn = lambda x, t, y: np.zeros(wrong, dtype=np.float32)  # noqa: E731
     with pytest.raises(ValueError, match="model output"):
         sample_ddim(fn, S100, (2, 1, 4, 4), np.zeros(2, dtype=int), 3, rng=np.random.default_rng(0))
     with pytest.raises(ValueError, match="model output"):
         sample_ancestral(fn, S100, (2, 1, 4, 4), np.zeros(2, dtype=int), np.random.default_rng(0))
+
+
+def test_a_batch_of_plain_numbers_can_be_sampled():
+    # shape (B,): one number per sample, with no channel or pixel axes
+    y = np.zeros(3, dtype=int)
+    fn = lambda x, t, y: np.zeros_like(x)  # noqa: E731
+    assert sample_ddim(fn, S100, (3,), y, 4, rng=np.random.default_rng(0)).shape == (3,)
+    assert sample_ancestral(fn, S100, (3,), y, np.random.default_rng(0)).shape == (3,)
+    assert sample_euler(fn, (3,), y, 4, np.random.default_rng(0)).shape == (3,)
 
 
 def test_a_model_that_returns_nan_stops_the_sampler():

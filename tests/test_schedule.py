@@ -100,14 +100,47 @@ def test_make_schedule_does_not_alias_the_input():
 
 
 @pytest.mark.parametrize(
-    "bad",
-    [np.array([0.1]), np.array([]), np.array([0.1, 0.0]), np.array([0.1, 1.0]), np.array([0.1, -0.2]),
-     np.array([0.1, np.nan]), np.ones((2, 2)) * 0.1],
-    ids=["one-step", "empty", "zero", "one", "negative", "nan", "2d"],
+    ("bad", "message"),
+    [
+        (np.array([0.1]), "1-D array with at least 2"),
+        (np.array([]), "1-D array with at least 2"),
+        (np.array(0.5), "1-D array with at least 2"),
+        (np.ones((2, 2)) * 0.1, "1-D array with at least 2"),
+        (np.array([0.1, 0.0]), "strictly between 0 and 1"),
+        (np.array([0.1, 1.0]), "strictly between 0 and 1"),
+        (np.array([0.1, 1.5]), "strictly between 0 and 1"),
+        (np.array([0.1, -0.2]), "strictly between 0 and 1"),
+        (np.array([0.1, np.nan]), "strictly between 0 and 1"),
+    ],
+    ids=["one-step", "empty", "zero-d", "2d", "zero", "one", "above-one", "negative", "nan"],
 )
-def test_make_schedule_rejects_bad_betas(bad):
-    with pytest.raises(ValueError):
+def test_make_schedule_rejects_bad_betas(bad, message):
+    with pytest.raises(ValueError, match=message):
         make_schedule(bad)
+
+
+def test_the_default_schedules_have_one_thousand_steps():
+    assert len(linear_betas()) == 1000 and len(cosine_betas()) == 1000
+
+
+def test_a_one_step_cosine_schedule_is_the_clipped_maximum():
+    np.testing.assert_array_equal(cosine_betas(1), [0.999])
+
+
+@pytest.mark.parametrize("make", [linear_betas, cosine_betas])
+def test_sqrt_fields_hold_over_the_whole_default_schedule(make):
+    s = make_schedule(make())
+    np.testing.assert_allclose(s.sqrt_ab**2 + s.sqrt_1m_ab**2, 1.0, rtol=1e-12)
+
+
+@pytest.mark.parametrize("make", [linear_betas, cosine_betas])
+def test_posterior_coefficients_match_the_ddim_form_over_the_whole_schedule(make):
+    # With e = (x_t - sqrt(ab) x0) / sqrt(1 - ab) the posterior mean is sqrt(ab_prev) x0 + sqrt(1 - ab_prev - var) e.
+    s = make_schedule(make())
+    k = np.sqrt(1 - s.alpha_bar_prev - s.posterior_variance)
+    root = np.sqrt(1 - s.alpha_bar)
+    np.testing.assert_allclose(s.posterior_coef_xt[1:], (k / root)[1:], rtol=1e-8)
+    np.testing.assert_allclose(s.posterior_coef_x0[1:], (np.sqrt(s.alpha_bar_prev) - k * s.sqrt_ab / root)[1:], rtol=1e-8)
 
 
 def test_a_beta_too_small_for_float64_is_rejected():

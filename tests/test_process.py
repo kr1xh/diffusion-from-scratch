@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 from hypothesis import given, settings, strategies as st
@@ -193,15 +195,16 @@ def test_float_or_bool_timesteps_are_rejected(bad):
 def test_timesteps_outside_the_schedule_are_rejected(bad):
     # a negative index would silently wrap around to the other end of the schedule
     x0, noise = batch()
-    with pytest.raises(ValueError, match="range"):
+    with pytest.raises(ValueError, match=r"range \[0, 999\]"):
         q_sample(LINEAR, x0, bad, noise)
-    with pytest.raises(ValueError, match="range"):
+    with pytest.raises(ValueError, match=r"range \[0, 999\]"):
         posterior(LINEAR, x0, noise, bad)
 
 
 def test_timesteps_must_match_the_batch():
     x0, noise = batch()
-    for t in (np.array([1, 2, 3]), np.array([[1, 2, 3, 4]]), np.array(5)):
+    # too few, too many, an extra axis on either side and a scalar; some of these would broadcast silently
+    for t in (np.array([1, 2, 3]), np.arange(5), np.array([[1, 2, 3, 4]]), np.arange(4).reshape(4, 1), np.array(5)):
         with pytest.raises(ValueError, match="batch"):
             q_sample(LINEAR, x0, t, noise)
 
@@ -220,11 +223,42 @@ def test_array_shapes_must_match():
         flow_target(noise, x0[:1])
 
 
+def test_array_shapes_must_match_in_either_order():
+    # the check must not depend on which of the two arrays is the larger one
+    x0, noise = batch()
+    t = np.zeros(4, dtype=int)
+    with pytest.raises(ValueError, match="same shape"):
+        q_sample(LINEAR, noise[:, :, :1], t, x0)
+    with pytest.raises(ValueError, match="same shape"):
+        posterior(LINEAR, x0[:1], noise, t)
+    with pytest.raises(ValueError, match="same shape"):
+        flow_path(x0[:, :, :1], noise, np.zeros(4))
+    with pytest.raises(ValueError, match="same shape"):
+        flow_target(x0[:1], noise)
+
+
 def test_scalars_are_not_a_batch():
     with pytest.raises(ValueError, match="batch of arrays"):
         q_sample(LINEAR, np.float64(1.0), np.array([0]), np.float64(1.0))
     with pytest.raises(ValueError, match="batch of arrays"):
         flow_target(1.0, 2.0)
+    # a scalar in front is refused as a scalar, not as a shape mismatch with the array behind it
+    with pytest.raises(ValueError, match="batch of arrays"):
+        q_sample(LINEAR, np.float64(1.0), np.array([0]), np.ones(3))
+    with pytest.raises(ValueError, match="batch of arrays"):
+        flow_target(1.0, np.ones(3))
+
+
+def test_one_number_per_sample_is_a_valid_batch():
+    rng = np.random.default_rng(1)
+    x0, noise = rng.standard_normal(4), rng.standard_normal(4)
+    t = np.array([0, 10, 500, 999])
+    expected = np.sqrt(LINEAR.alpha_bar[t]) * x0 + np.sqrt(1 - LINEAR.alpha_bar[t]) * noise
+    np.testing.assert_allclose(q_sample(LINEAR, x0, t, noise), expected, rtol=1e-12)
+    s = np.array([0.0, 0.25, 0.5, 1.0])
+    out = flow_path(noise, x0, s)
+    np.testing.assert_allclose(out, (1 - s) * noise + s * x0, rtol=1e-12)
+    assert out.shape == (4,)
 
 
 @pytest.mark.parametrize("bad", [np.array([-0.1, 0, 0, 0]), np.array([0, 0, 0, 1.1]), np.array([np.nan, 0, 0, 0])])
@@ -236,5 +270,15 @@ def test_flow_times_outside_the_unit_interval_are_rejected(bad):
 
 def test_flow_times_must_match_the_batch():
     noise, data = batch()
-    with pytest.raises(ValueError, match="batch"):
-        flow_path(noise, data, np.zeros(3))
+    # too few, too many, an extra axis on either side and a scalar; some of these would broadcast silently
+    for bad in (np.zeros(3), np.zeros(5), np.zeros((4, 1)), np.zeros((1, 4)), np.array(0.5)):
+        with pytest.raises(ValueError, match="batch"):
+            flow_path(noise, data, bad)
+
+
+def test_refusing_flow_times_raises_no_warnings():
+    noise, data = batch()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ValueError, match="between 0 and 1"):
+            flow_path(noise, data, np.array([0.0, 0.5, 1.5, 0.2]))
