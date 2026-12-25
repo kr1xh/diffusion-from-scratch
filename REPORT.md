@@ -93,8 +93,45 @@ Free RAM before the run was 2639 MB for run 1 and 4321 MB for run 2.
 
 **Limits.**
 - Two runs of 20 steps each. The order of the three counts is the same in both runs, but throughput moved by 4.5% to 16% between them.
-- The free memory at the start differed by 1.7 GB between the runs because of other programs, so the lowest-free figures do not compare across runs. Run 1 cleared the 500 MB floor by only 94 MB with three jobs. Free memory fell by 2.0 GB in run 1 and 3.1 GB in run 2 while three jobs ran, and other programs moved it too, so I take about 3.6 GB free as the level a three-job sweep needs to keep 500 MB spare. That is a rough estimate. With less free, the sweep runs fewer jobs.
+- The free memory at the start differed by 1.7 GB between the runs because of other programs, so the lowest-free figures do not compare across runs. Run 1 cleared the 500 MB floor by only 94 MB with three jobs. Free memory fell by 2.0 GB in run 1 and 3.1 GB in run 2 while three jobs ran, and other programs moved it too, so I take about 3.6 GB free as the level a three-job sweep needs to keep 500 MB spare. That is a rough estimate, and the pilot section below puts it higher. With less free, the sweep runs fewer jobs.
 - The counts always ran in the order 1, 2, 3, so three jobs ran last, on a warmer chip. That works against three jobs.
 - Before run 1 another program kept the CPU at 54 to 98% busy for about 8 seconds, before the jobs started. The jobs' own step times in that run agree with each other to within 1.5%.
 - Only splits that use the 4 cores were tried. Two jobs with four threads each, or four jobs, were not measured.
 - The timed windows overlap because the jobs start together, but nothing forces them to end together, so a job that finishes first leaves the rest slightly more room at the end.
+
+---
+
+## Pilot: which learning rate and EMA decay to train with
+
+```
+python -m experiments.pilot sweep --steps 2000 --lrs 5e-4 1e-3 2e-3 --emas 0.99 0.995 0.999 --parallel 3
+python -m experiments.pilot plot --out docs/figures/pilot_loss.png
+```
+
+About 2 hours 22 minutes here, with one run at a time. The raw numbers go to `results/pilot/`.
+
+**Setup.** There is one run per learning rate. Each trains the default model (1.87M parameters, noise-prediction objective, linear schedule, 10% of labels dropped) for 2000 steps with batch size 64, a 100-step warm-up, cosine decay to zero and gradient clipping at 1.0. All three runs use seed 0, so they see the same batches and the same noise. Each run keeps three EMA shadows with decay 0.99, 0.995 and 0.999. When training ends, the raw weights and each shadow are scored on the first 1024 MNIST test images: the mean squared error of the predicted noise at evenly spaced timesteps, with fixed noise and the true labels. A model that predicts no noise scores about 1.0 on this measure.
+
+I fixed the choice rule before the run. It looks at the shadows only and takes the lowest loss. Among settings within 2% of that loss it takes the lowest learning rate, and then the larger decay.
+
+| Learning rate | Raw weights | EMA 0.99 | EMA 0.995 | EMA 0.999 |
+|---|---|---|---|---|
+| 5e-4 | 0.04586 | 0.04589 | 0.04600 | 0.04601 |
+| 1e-3 | 0.04136 | 0.04138 | 0.04146 | 0.04147 |
+| 2e-3 | 0.03860 | 0.03862 | 0.03869 | 0.03870 |
+
+![Training loss against step for the three pilot runs on a log axis](docs/figures/pilot_loss.png)
+
+**Answer.** The rule picks learning rate 2e-3 with EMA decay 0.999 (loss 0.03870). The learning rate decides it. The loss falls at each higher rate: 2e-3 scores 16% below 5e-4 and 7% below 1e-3. The smoothed training curves in the figure keep the same order at all 200 logged points, with 2e-3 lowest.
+
+The decay decides nothing. The three shadows differ by 0.2% to 0.3% inside each run, and the raw weights score slightly better than every shadow (by 0.05% to 0.07% against the best one). The shadow with the lowest loss is 0.99 at 2e-3 (0.03862). The rule took 0.999 only because all three shadows sit within 2% of that. With the warm-up formula `min(max, (1 + n) / (10 + n))` the decay reaches 0.99 at about step 890, 0.995 at about step 1790 and 0.999 at about step 8990, so in 2000 steps the 0.995 and 0.999 shadows are almost the same average. The EMA choice is provisional and I will check it again on the longer runs.
+
+**Limits.**
+- Each learning rate has one run with one seed. I did not measure how much the loss moves between seeds, so the 7% gap between 1e-3 and 2e-3 may not hold with another seed. The 16% gap to 5e-4 is more likely to. Sharing the seed means the three runs see identical batches, which makes the comparison paired.
+- 2e-3 is the top of the grid and the loss was still falling as the rate went up. A higher rate may do better and was not tried.
+- The score is one fixed noise draw on 1024 test images. I did not measure how much it would move with a different draw.
+- The best rate after 2000 steps with a cosine decay to zero may differ from the best rate for the longer runs planned next.
+- A lower loss says nothing yet about the digits the model draws. The gate in the next step checks samples.
+- The runs took 1.28 to 1.60 seconds per step against 1.25 in study 1, and the third run was the slowest. The laptop ran other software. The step count is fixed, so this changes the time and not the result.
+- Free memory was 1.8 to 2.7 GB when the sweep started, which only fits one job. A sweep worker peaks at about 1.36 GB, so three jobs need about 4.7 GB free with the 500 MB spare. This replaces the 3.6 GB estimate in the section above, which came from a worker that did no scoring.
+- The sweep can set its step count from a timing of 10 steps. My first attempt did, under heavy load from other programs (3.1 seconds per step), and would have trained 907 steps per run. I stopped it after 4 minutes and fixed the count at 2000 instead.
