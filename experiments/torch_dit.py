@@ -48,19 +48,20 @@ def dit_block(P: dict, prefix: str, x: torch.Tensor, c: torch.Tensor, heads: int
 
 def timestep_embedder(P: dict, prefix: str, t, freq_dim: int) -> torch.Tensor:
     """TimestepEmbedder: embedding, Linear, SiLU, Linear."""
-    e = timestep_embedding(torch.as_tensor(t), freq_dim)
+    e = timestep_embedding(torch.as_tensor(t), freq_dim).to(P[f"{prefix}fc1.weight"].dtype)  # float64 maths, then the parameter dtype
     h = F.silu(e @ P[f"{prefix}fc1.weight"] + P[f"{prefix}fc1.bias"])
     return h @ P[f"{prefix}fc2.weight"] + P[f"{prefix}fc2.bias"]
 
 
 def dit_forward(P: dict, cfg, x, t, y) -> torch.Tensor:
-    """The whole denoiser over a parameter dict: x (B, C, H, W) in, the same shape out."""
+    """The whole denoiser over a parameter dict: x (B, C, H, W) in, the same shape out, in the parameters' dtype."""
     p, C, size = cfg.patch, cfg.channels, cfg.image_size
     g = size // p
-    x = torch.as_tensor(x, dtype=torch.float64)
+    dt = P["patch_embed.weight"].dtype
+    x = torch.as_tensor(x, dtype=dt)
     B = x.shape[0]
     tokens = x.reshape(B, C, g, p, g, p).permute(0, 2, 4, 3, 5, 1).reshape(B, g * g, p * p * C)
-    h = tokens @ P["patch_embed.weight"] + P["patch_embed.bias"] + torch.as_tensor(sincos_pos_embed_2d(cfg.d_model, g))
+    h = tokens @ P["patch_embed.weight"] + P["patch_embed.bias"] + torch.as_tensor(sincos_pos_embed_2d(cfg.d_model, g), dtype=dt)
     c = timestep_embedder(P, "t_embed.", t, 256) + P["y_embed.table.weight"][torch.as_tensor(y)]
     for i in range(cfg.n_layer):
         h = dit_block(P, f"blocks.{i}.", h, c, cfg.n_head)
