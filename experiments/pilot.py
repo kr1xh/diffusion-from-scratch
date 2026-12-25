@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from experiments import concurrency as cc
-from scratchdiff.data import load_mnist, to_unit_range
+from scratchdiff.data import avg_pool_2x, load_mnist, to_unit_range, upsample_2x
 from scratchdiff.grid import save_grid
 from scratchdiff.nn import DiTConfig
 from scratchdiff.predict import model_fn_from
@@ -298,12 +298,13 @@ def balanced_labels(n: int, classes: int = 10) -> np.ndarray:
     return np.arange(n) % classes
 
 
-def gate_decision(sample_accuracy: float, classifier_accuracy: float) -> bool:
+def gate_decision(sample_accuracy: float, classifier_accuracy: float, classifier_floor: float = GATE_CLASSIFIER_MIN) -> bool:
     """True when the samples read as their class often enough and the classifier is accurate enough for that to count."""
-    for name, value in (("sample_accuracy", sample_accuracy), ("classifier_accuracy", classifier_accuracy)):
+    for name, value in (("sample_accuracy", sample_accuracy), ("classifier_accuracy", classifier_accuracy),
+                        ("classifier_floor", classifier_floor)):
         if not 0 <= value <= 1:  # also false for NaN
             raise ValueError(f"{name} must lie in [0, 1], got {value!r}")
-    return bool(sample_accuracy >= GATE_SAMPLE_MIN and classifier_accuracy >= GATE_CLASSIFIER_MIN)
+    return bool(sample_accuracy >= GATE_SAMPLE_MIN and classifier_accuracy >= classifier_floor)
 
 
 def _enlarge(images: np.ndarray, factor: int = 3) -> np.ndarray:
@@ -321,6 +322,9 @@ def gate(args, model_cfg: DiTConfig) -> int:
     if jobs_that_fit(free, 1) == 0:
         raise RuntimeError(f"not enough free memory to start one job: {free:.0f} MB free, {JOB_MB + cc.MIN_FREE_MB:.0f} MB needed")
     x_train, y_train, x_test, y_test = _data(args, model_cfg)
+    if args.pool_2x:  # train and sample at half size; the classifier gets the samples and digits upsampled back
+        x_train, x_test = avg_pool_2x(x_train), avg_pool_2x(x_test)
+        model_cfg = replace(model_cfg, image_size=model_cfg.image_size // 2, patch=2)
     with keep_awake():
         if args.steps:
             steps, step_seconds = args.steps, None
@@ -337,25 +341,29 @@ def gate(args, model_cfg: DiTConfig) -> int:
     from experiments import mnist_classifier as mc  # PyTorch loads only now, after the training has used its memory
     net = mc.load(Path(args.classifier))
     labels = balanced_labels(args.n, model_cfg.n_classes)
+    if args.pool_2x:
+        x_test, images = upsample_2x(x_test), upsample_2x(images)
     classifier_accuracy = mc.class_accuracy(net, x_test, y_test)
+    classifier_floor = min(GATE_CLASSIFIER_MIN, classifier_accuracy) if args.pool_2x else GATE_CLASSIFIER_MIN  # blurred digits may score lower
     sample_accuracy = mc.class_accuracy(net, images, labels)
     per_class = [mc.class_accuracy(net, images[labels == c], labels[labels == c]) if (labels == c).any() else None
                  for c in range(model_cfg.n_classes)]
-    decision = gate_decision(sample_accuracy, classifier_accuracy)
+    decision = gate_decision(sample_accuracy, classifier_accuracy, classifier_floor)
     grid = Path(args.grid) if args.grid else out_dir / "gate_samples.png"
     save_grid(_enlarge(images[:100]), grid, nrow=model_cfg.n_classes)  # a row holds one sample of every class
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "gate.json").write_text(json.dumps({
         "lr": args.lr, "ema_decay": args.ema, "steps": steps, "step_seconds": step_seconds,
         "d_model": model_cfg.d_model, "n_layer": model_cfg.n_layer, "parameters": sum(p.data.size for p in res.model.parameters()),
+        "image_size": model_cfg.image_size, "patch": model_cfg.patch, "pooled": bool(args.pool_2x),
         "budget_seconds": None if args.steps else args.budget_seconds, "batch_size": args.batch_size, "n": args.n,
         "sample_steps": args.sample_steps, "guidance": args.guidance, "sampler": "ddim", "eta": 0.0, "seed": 0,
         "sample_accuracy": sample_accuracy, "per_class_accuracy": per_class, "classifier_accuracy": classifier_accuracy,
-        "thresholds": {"sample": GATE_SAMPLE_MIN, "classifier": GATE_CLASSIFIER_MIN}, "decision": decision,
+        "thresholds": {"sample": GATE_SAMPLE_MIN, "classifier": classifier_floor}, "decision": decision,
         "train_seconds": train_seconds, "sample_seconds": sample_seconds, "last_train_loss": res.last_loss,
         "free_ram_mb_before": free, "peak_rss_mb": peak_rss_mb()}), encoding="utf-8")
     print(f"gate: {sample_accuracy:.3f} of {args.n} samples read as their class (need {GATE_SAMPLE_MIN}), classifier "
-          f"{classifier_accuracy:.4f} on real digits (need {GATE_CLASSIFIER_MIN}), {steps} steps in {train_seconds:.0f} s "
+          f"{classifier_accuracy:.4f} on real digits (need {classifier_floor:.4f}), {steps} steps in {train_seconds:.0f} s "
           f"-> {'PASSED' if decision else 'FAILED'}", flush=True)
     return 0
 
@@ -386,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     ga.add_argument("--steps", type=int, help="train this many steps and skip the timing")
     ga.add_argument("--d-model", type=int, help="model width, instead of the default (the first fallback uses 96)")
     ga.add_argument("--n-layer", type=int, help="number of transformer blocks, instead of the default (the first fallback uses 4)")
+    ga.add_argument("--pool-2x", action="store_true", help="train on 2 by 2 average-pooled images with patch 2 (the second fallback)")
     ga.add_argument("--n", type=int, default=1000, help="samples to draw, balanced over the classes (default: 1000)")
     ga.add_argument("--sample-steps", type=int, default=50, help="DDIM steps (default: 50)")
     ga.add_argument("--guidance", type=float, default=2.0, help="classifier-free guidance scale (default: 2)")

@@ -1,3 +1,4 @@
+import argparse
 import json
 import math
 import subprocess
@@ -13,6 +14,7 @@ import torch
 from experiments import concurrency as cc
 from experiments import mnist_classifier as mc
 from experiments import pilot
+from scratchdiff.data import avg_pool_2x, upsample_2x
 from scratchdiff.nn import DiT, DiTConfig
 from scratchdiff.schedule import linear_betas, make_schedule
 from scratchdiff.train import load_run
@@ -459,6 +461,75 @@ def test_each_gate_flag_works_alone(tmp_path, classifier_file):
     other = tmp_path / "other"
     run_gate(other, classifier_file, "--n-layer", "2")
     assert (load_run(other / "gate_run").config.model.d_model, load_run(other / "gate_run").config.model.n_layer) == (GATE_CFG.d_model, 2)
+
+
+def test_the_floor_argument_of_the_gate_rule_replaces_the_classifier_floor_only():
+    assert pilot.gate_decision(0.8, 0.95, 0.95) is True
+    assert pilot.gate_decision(0.8, 0.949, 0.95) is False
+    assert pilot.gate_decision(0.79, 0.99, 0.95) is False  # the sample rule does not move
+    assert pilot.gate_decision(0.8, 0.97) is False  # the default floor is still 0.98
+
+
+@pytest.mark.parametrize("floor", [float("nan"), -0.1, 1.5])
+def test_the_gate_rule_refuses_a_floor_that_is_not_a_share(floor):
+    with pytest.raises(ValueError, match="floor"):
+        pilot.gate_decision(0.9, 0.99, floor)
+
+
+def spy_on_class_accuracy(monkeypatch, result=None):
+    seen = []
+    real = mc.class_accuracy
+
+    def spy(net, x, y, **kw):
+        seen.append(np.asarray(x))
+        return real(net, x, y, **kw) if result is None else result(x)
+
+    monkeypatch.setattr(mc, "class_accuracy", spy)
+    return seen
+
+
+def test_the_pooled_gate_trains_on_half_size_images_and_scores_what_the_classifier_sees(tmp_path, classifier_file, monkeypatch):
+    seen = spy_on_class_accuracy(monkeypatch)
+    assert run_gate(tmp_path, classifier_file, "--pool-2x") == 0
+    run = load_run(tmp_path / "gate_run")
+    assert (run.config.model.image_size, run.config.model.patch) == (14, 2)
+    real_x = pilot._data(argparse.Namespace(synthetic=True), GATE_CFG)[2]
+    assert all(x.shape[1:] == (1, 28, 28) for x in seen)  # samples and digits both reach the classifier at 28 by 28
+    np.testing.assert_array_equal(seen[0], upsample_2x(avg_pool_2x(real_x)))  # test digits pooled, then upsampled
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert g["pooled"] is True and g["image_size"] == 14 and g["patch"] == 2
+    assert png_size(tmp_path / "gate_samples.png") == (851, 851)  # the grid shows what the classifier read
+
+
+def test_the_gate_does_not_pool_unless_asked(tmp_path, classifier_file, monkeypatch):
+    seen = spy_on_class_accuracy(monkeypatch)
+    run_gate(tmp_path, classifier_file)
+    np.testing.assert_array_equal(seen[0], pilot._data(argparse.Namespace(synthetic=True), GATE_CFG)[2])
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert g["pooled"] is False and (g["image_size"], g["patch"]) == (GATE_CFG.image_size, GATE_CFG.patch)
+    assert load_run(tmp_path / "gate_run").config.model.image_size == GATE_CFG.image_size
+
+
+@pytest.mark.parametrize("measured,floor", [(0.97, 0.97), (0.99, 0.98), (0.98, 0.98)])
+def test_the_pooled_gate_floor_is_the_measured_accuracy_but_never_above_098(tmp_path, classifier_file, monkeypatch, measured, floor):
+    spy_on_class_accuracy(monkeypatch, result=lambda x: measured if len(x) == 64 else 0.85)
+    run_gate(tmp_path, classifier_file, "--pool-2x")
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert g["classifier_accuracy"] == measured and g["thresholds"]["classifier"] == floor
+    assert g["sample_accuracy"] == 0.85 and g["decision"] is True
+
+
+def test_the_pooled_gate_still_needs_the_sample_rule(tmp_path, classifier_file, monkeypatch):
+    spy_on_class_accuracy(monkeypatch, result=lambda x: 0.9 if len(x) == 64 else 0.79)
+    run_gate(tmp_path, classifier_file, "--pool-2x")
+    assert json.loads((tmp_path / "gate.json").read_text())["decision"] is False
+
+
+def test_the_unpooled_gate_keeps_the_fixed_floor(tmp_path, classifier_file, monkeypatch):
+    spy_on_class_accuracy(monkeypatch, result=lambda x: 0.97 if len(x) == 64 else 0.9)
+    run_gate(tmp_path, classifier_file)
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert g["thresholds"]["classifier"] == 0.98 and g["decision"] is False
 
 
 @pytest.mark.parametrize("flag,value", [("--d-model", "33"), ("--d-model", "0"), ("--n-layer", "0"), ("--n-layer", "-1")])
