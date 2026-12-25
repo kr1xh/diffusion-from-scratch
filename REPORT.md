@@ -64,3 +64,37 @@ About 50 minutes in all. Needs the `[dev]` extra for PyTorch.
 - The PyTorch side is written from the same design as the engine. The study shows that the engine's autograd and optimiser follow PyTorch, and it can't show that the architecture itself is the right one.
 - The engine's gradient clipping adds up the norm in float64, while PyTorch uses float32. That is a tiny extra difference and part of what the float32 gap measures.
 - Times vary by a few percent between runs, and the laptop runs other software. In every step the engine runs before PyTorch.
+
+---
+
+## Running training jobs side by side on this laptop
+
+The later studies train many models, so I measured how many jobs can share the 4 cores before each one slows down too much. This is a measurement of the machine and decides how many sweep runs go in parallel. It is not one of the numbered studies.
+
+```
+python -m experiments.concurrency --jobs 1 2 3 --steps 20
+```
+
+About 3 minutes for one run of the command.
+
+**Setup.** Each job is a separate process that trains the default model on real MNIST batches. Every job runs 2 warm-up steps and then 20 timed steps, and all jobs start together once each is ready. The 4 cores are split between the jobs, so each process gets `OPENBLAS_NUM_THREADS` of 4, 2 and 1. A sampler reads the free physical memory every 2 seconds while the jobs run. The best count is the one with the highest total steps per second among the counts that left at least 500 MB free.
+
+I ran the command twice, back to back, on AC power.
+
+| Jobs | Threads each | Seconds per step, run 1 | Seconds per step, run 2 | Total steps per second, run 1 | Total steps per second, run 2 | Lowest free RAM, run 1 | Lowest free RAM, run 2 |
+|---|---|---|---|---|---|---|---|
+| 1 | 4 | 1.46 | 1.26 | 0.684 | 0.794 | 1360 MB | 3112 MB |
+| 2 | 2 | 2.02 and 2.03 | 1.87 and 1.87 | 0.989 | 1.071 | 1202 MB | 1916 MB |
+| 3 | 1 | 2.50, 2.49 and 2.52 | 2.39, 2.42 and 2.39 | 1.197 | 1.251 | 594 MB | 1177 MB |
+
+Free RAM before the run was 2639 MB for run 1 and 4321 MB for run 2.
+
+**Answer.** Three jobs at one thread each give the most total work in both runs, 1.6 to 1.75 times the throughput of a single job at four threads. Each job runs slower in return, 2.4 to 2.5 seconds per step against 1.3 to 1.5, so a run takes longer on the clock but three finish together. Two jobs land in between. The one-job time in run 2 (1.26 s per step) matches the study 1 engine time of 1.25 s per step.
+
+**Limits.**
+- Two runs of 20 steps each. The order of the three counts is the same in both runs, but throughput moved by 4.5% to 16% between them.
+- The free memory at the start differed by 1.7 GB between the runs because of other programs, so the lowest-free figures do not compare across runs. Run 1 cleared the 500 MB floor by only 94 MB with three jobs. Free memory fell by 2.0 GB in run 1 and 3.1 GB in run 2 while three jobs ran, and other programs moved it too, so I take about 3.6 GB free as the level a three-job sweep needs to keep 500 MB spare. That is a rough estimate. With less free, the sweep runs fewer jobs.
+- The counts always ran in the order 1, 2, 3, so three jobs ran last, on a warmer chip. That works against three jobs.
+- Before run 1 another program kept the CPU at 54 to 98% busy for about 8 seconds, before the jobs started. The jobs' own step times in that run agree with each other to within 1.5%.
+- Only splits that use the 4 cores were tried. Two jobs with four threads each, or four jobs, were not measured.
+- The timed windows overlap because the jobs start together, but nothing forces them to end together, so a job that finishes first leaves the rest slightly more room at the end.
