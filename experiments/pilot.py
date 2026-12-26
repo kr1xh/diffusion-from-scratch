@@ -5,6 +5,11 @@ and scores the raw weights and every shadow on held-out test images with a fixed
 
     python -m experiments.pilot sweep --budget-seconds 4800 --lrs 5e-4 1e-3 2e-3 --emas 0.99 0.995 0.999 --parallel 3
     python -m experiments.pilot plot --out docs/figures/pilot_loss.png
+
+`gate` then trains one fresh model with the chosen settings, draws class-conditional samples and asks the MNIST classifier
+whether they read as the requested digit:
+
+    python -m experiments.pilot gate --lr 2e-3 --ema 0.999 --budget-seconds 3600
 """
 
 import argparse
@@ -16,20 +21,24 @@ import os
 import subprocess
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
 
 from experiments import concurrency as cc
-from scratchdiff.data import load_mnist, to_unit_range
+from scratchdiff.data import avg_pool_2x, load_mnist, to_unit_range, upsample_2x
+from scratchdiff.grid import save_grid
 from scratchdiff.nn import DiTConfig
 from scratchdiff.predict import model_fn_from
 from scratchdiff.process import q_sample
+from scratchdiff.sample import generate
 from scratchdiff.schedule import Schedule
 from scratchdiff.train import TrainConfig, schedule_for, train
 
 WORKER = ["-m", "experiments.pilot", "run"]
+GATE_SAMPLE_MIN = 0.80  # share of samples the classifier must read as the requested digit (a planning value)
+GATE_CLASSIFIER_MIN = 0.98  # the classifier's own accuracy on real test digits, so its verdicts count
 JOB_MB = 1400.0  # peak working set of one sweep worker on real MNIST (1345 MB in a 3-step run), with a little spare
 TIE = 1.02  # losses within 2 percent of the best count as tied
 COLORS = ["#257de0", "#f47230", "#00b894"]  # dataviz palette slots 1 to 3, validated on white
@@ -281,7 +290,85 @@ def _data(args, cfg: DiTConfig):
     return to_unit_range(m.x_train), m.y_train.astype(np.int64), to_unit_range(m.x_test), m.y_test.astype(np.int64)
 
 
-def main(argv=None, *, cfg: DiTConfig | None = None) -> int:
+def balanced_labels(n: int, classes: int = 10) -> np.ndarray:
+    """n labels that cycle through 0..classes-1, so an n divisible by `classes` gives every class the same count."""
+    for name, value in (("n", n), ("classes", classes)):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
+            raise ValueError(f"{name} must be an integer of at least 1, got {value!r}")
+    return np.arange(n) % classes
+
+
+def gate_decision(sample_accuracy: float, classifier_accuracy: float, classifier_floor: float = GATE_CLASSIFIER_MIN) -> bool:
+    """True when the samples read as their class often enough and the classifier is accurate enough for that to count."""
+    for name, value in (("sample_accuracy", sample_accuracy), ("classifier_accuracy", classifier_accuracy),
+                        ("classifier_floor", classifier_floor)):
+        if not 0 <= value <= 1:  # also false for NaN
+            raise ValueError(f"{name} must lie in [0, 1], got {value!r}")
+    return bool(sample_accuracy >= GATE_SAMPLE_MIN and classifier_accuracy >= classifier_floor)
+
+
+def _enlarge(images: np.ndarray, factor: int = 3) -> np.ndarray:
+    """Repeat each pixel factor by factor times, so a 10 by 10 grid of 28 pixel digits is wide enough to read."""
+    return np.repeat(np.repeat(images, factor, axis=2), factor, axis=3)
+
+
+def gate(args, model_cfg: DiTConfig) -> int:
+    out_dir = Path(args.out_dir)
+    sizes = {"d_model": args.d_model, "n_layer": args.n_layer}
+    model_cfg = replace(model_cfg, **{k: v for k, v in sizes.items() if v is not None})
+    if not Path(args.classifier).is_file():
+        raise FileNotFoundError(f"no classifier at {args.classifier}: run python -m experiments.mnist_classifier first")
+    free = cc.free_ram_mb()
+    if jobs_that_fit(free, 1) == 0:
+        raise RuntimeError(f"not enough free memory to start one job: {free:.0f} MB free, {JOB_MB + cc.MIN_FREE_MB:.0f} MB needed")
+    x_train, y_train, x_test, y_test = _data(args, model_cfg)
+    if args.pool_2x:  # train and sample at half size; the classifier gets the samples and digits upsampled back
+        x_train, x_test = avg_pool_2x(x_train), avg_pool_2x(x_test)
+        model_cfg = replace(model_cfg, image_size=model_cfg.image_size // 2, patch=2)
+    with keep_awake():
+        if args.steps:
+            steps, step_seconds = args.steps, None
+        else:
+            steps, step_seconds = steps_under_load(args.budget_seconds, 1, model_cfg, synthetic=args.synthetic)
+        cfg = _train_config(args.lr, steps, (args.ema,), model_cfg, args.batch_size)
+        t0 = time.monotonic()
+        res = train(cfg, x_train, y_train, out_dir / "gate_run")
+        train_seconds = time.monotonic() - t0
+        res.emas[args.ema].copy_to(res.model)
+        t1 = time.monotonic()
+        images = generate(cfg, res.model, n=args.n, steps=args.sample_steps, guidance=args.guidance, sampler="ddim", eta=0.0, seed=0)
+        sample_seconds = time.monotonic() - t1
+    from experiments import mnist_classifier as mc  # PyTorch loads only now, after the training has used its memory
+    net = mc.load(Path(args.classifier))
+    labels = balanced_labels(args.n, model_cfg.n_classes)
+    if args.pool_2x:
+        x_test, images = upsample_2x(x_test), upsample_2x(images)
+    classifier_accuracy = mc.class_accuracy(net, x_test, y_test)
+    classifier_floor = min(GATE_CLASSIFIER_MIN, classifier_accuracy) if args.pool_2x else GATE_CLASSIFIER_MIN  # blurred digits may score lower
+    sample_accuracy = mc.class_accuracy(net, images, labels)
+    per_class = [mc.class_accuracy(net, images[labels == c], labels[labels == c]) if (labels == c).any() else None
+                 for c in range(model_cfg.n_classes)]
+    decision = gate_decision(sample_accuracy, classifier_accuracy, classifier_floor)
+    grid = Path(args.grid) if args.grid else out_dir / "gate_samples.png"
+    save_grid(_enlarge(images[:100]), grid, nrow=model_cfg.n_classes)  # a row holds one sample of every class
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "gate.json").write_text(json.dumps({
+        "lr": args.lr, "ema_decay": args.ema, "steps": steps, "step_seconds": step_seconds,
+        "d_model": model_cfg.d_model, "n_layer": model_cfg.n_layer, "parameters": sum(p.data.size for p in res.model.parameters()),
+        "image_size": model_cfg.image_size, "patch": model_cfg.patch, "pooled": bool(args.pool_2x),
+        "budget_seconds": None if args.steps else args.budget_seconds, "batch_size": args.batch_size, "n": args.n,
+        "sample_steps": args.sample_steps, "guidance": args.guidance, "sampler": "ddim", "eta": 0.0, "seed": 0,
+        "sample_accuracy": sample_accuracy, "per_class_accuracy": per_class, "classifier_accuracy": classifier_accuracy,
+        "thresholds": {"sample": GATE_SAMPLE_MIN, "classifier": classifier_floor}, "decision": decision,
+        "train_seconds": train_seconds, "sample_seconds": sample_seconds, "last_train_loss": res.last_loss,
+        "free_ram_mb_before": free, "peak_rss_mb": peak_rss_mb()}), encoding="utf-8")
+    print(f"gate: {sample_accuracy:.3f} of {args.n} samples read as their class (need {GATE_SAMPLE_MIN}), classifier "
+          f"{classifier_accuracy:.4f} on real digits (need {classifier_floor:.4f}), {steps} steps in {train_seconds:.0f} s "
+          f"-> {'PASSED' if decision else 'FAILED'}", flush=True)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m experiments.pilot", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sw = sub.add_parser("sweep", help="train one run per learning rate and choose a learning rate and EMA decay")
@@ -300,11 +387,29 @@ def main(argv=None, *, cfg: DiTConfig | None = None) -> int:
     pl = sub.add_parser("plot", help="draw the loss curves of the finished runs")
     pl.add_argument("--out-dir", type=Path, default=Path("results/pilot"))
     pl.add_argument("--out", type=Path, default=Path("docs/figures/pilot_loss.png"))
-    for p in (sw, run):
+    ga = sub.add_parser("gate", help="train a fresh model, sample it and ask the classifier if the digits read as their class")
+    ga.add_argument("--lr", type=float, required=True)
+    ga.add_argument("--ema", type=float, required=True, help="decay of the EMA shadow to sample with")
+    ga.add_argument("--budget-seconds", type=float, default=3600.0, help="wall time to train for, at the measured pace")
+    ga.add_argument("--steps", type=int, help="train this many steps and skip the timing")
+    ga.add_argument("--d-model", type=int, help="model width, instead of the default (the first fallback uses 96)")
+    ga.add_argument("--n-layer", type=int, help="number of transformer blocks, instead of the default (the first fallback uses 4)")
+    ga.add_argument("--pool-2x", action="store_true", help="train on 2 by 2 average-pooled images with patch 2 (the second fallback)")
+    ga.add_argument("--n", type=int, default=1000, help="samples to draw, balanced over the classes (default: 1000)")
+    ga.add_argument("--sample-steps", type=int, default=50, help="DDIM steps (default: 50)")
+    ga.add_argument("--guidance", type=float, default=2.0, help="classifier-free guidance scale (default: 2)")
+    ga.add_argument("--classifier", type=Path, default=Path("results/classifier.pt"))
+    ga.add_argument("--out-dir", type=Path, default=Path("results/pilot"))
+    ga.add_argument("--grid", type=Path, help="default: <out-dir>/gate_samples.png")
+    for p in (sw, run, ga):
         p.add_argument("--batch-size", type=int, default=64)
         p.add_argument("--data-root", type=Path, default=Path("data"))
         p.add_argument("--synthetic", action="store_true", help="random images instead of MNIST (for tests)")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None, *, cfg: DiTConfig | None = None) -> int:
+    args = build_parser().parse_args(argv)
     if args.cmd == "plot":
         plot(args.out_dir, args.out)
         return 0
@@ -313,6 +418,8 @@ def main(argv=None, *, cfg: DiTConfig | None = None) -> int:
         r = run_one(args.lr, args.steps, args.run_dir, tuple(args.emas), model_cfg, _data(args, model_cfg), args.batch_size)
         print(f"lr {r['lr']:g}: {r['steps']} steps in {r['seconds']:.0f} s, raw {r['raw_loss']:.5f}, shadows {r['ema_losses']}", flush=True)
         return 0
+    if args.cmd == "gate":
+        return gate(args, cfg or DiTConfig())
     return sweep(args, cfg or DiTConfig())
 
 

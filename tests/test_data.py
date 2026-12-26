@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 
 from scratchdiff import data
-from scratchdiff.data import FILES, MIRRORS, Mnist, ensure_mnist, load_mnist, main, parse_idx, pin, to_unit_range
+from scratchdiff.data import (FILES, MIRRORS, Mnist, avg_pool_2x, ensure_mnist, load_mnist, main, parse_idx, pin, to_unit_range,
+                              upsample_2x)
 
 NAMES = ("train-images-idx3-ubyte.gz", "train-labels-idx1-ubyte.gz", "t10k-images-idx3-ubyte.gz", "t10k-labels-idx1-ubyte.gz")
 
@@ -516,6 +517,58 @@ def test_to_unit_range():
 def test_to_unit_range_refuses_other_dtypes_and_shapes(bad):
     with pytest.raises(ValueError, match="uint8"):
         to_unit_range(bad)
+
+
+# pooling to half size and back
+
+
+def test_avg_pool_2x_halves_the_size_and_keeps_a_constant_image_constant():
+    out = avg_pool_2x(np.full((3, 1, 28, 28), 0.25, dtype=np.float32))
+    assert out.shape == (3, 1, 14, 14) and out.dtype == np.float32
+    np.testing.assert_array_equal(out, np.full((3, 1, 14, 14), 0.25, dtype=np.float32))
+
+
+def test_avg_pool_2x_turns_a_checkerboard_into_a_half():
+    board = (np.indices((28, 28)).sum(axis=0) % 2).astype(np.float32)[None, None]
+    np.testing.assert_allclose(avg_pool_2x(board), np.full((1, 1, 14, 14), 0.5), atol=1e-7)
+
+
+def test_avg_pool_2x_averages_each_two_by_two_block():
+    x = np.arange(16, dtype=np.float32).reshape(1, 1, 4, 4)
+    np.testing.assert_allclose(avg_pool_2x(x)[0, 0], [[2.5, 4.5], [10.5, 12.5]])
+
+
+def test_avg_pool_2x_keeps_pixels_inside_the_unit_range_and_channels_apart():
+    rng = np.random.default_rng(0)
+    x = rng.uniform(-1, 1, (4, 3, 8, 6)).astype(np.float32)
+    out = avg_pool_2x(x)
+    assert out.shape == (4, 3, 4, 3) and out.min() >= -1 and out.max() <= 1
+    np.testing.assert_allclose(out[:, 1], avg_pool_2x(x[:, 1:2])[:, 0], atol=1e-7)
+
+
+@pytest.mark.parametrize("bad", [np.zeros((28, 28), dtype=np.float32), np.zeros((2, 28, 28), dtype=np.float32),
+                                 np.zeros((2, 1, 27, 28), dtype=np.float32), np.zeros((2, 1, 28, 7), dtype=np.float32)])
+def test_the_pooling_helpers_refuse_shapes_they_cannot_halve_or_double(bad):
+    with pytest.raises(ValueError):
+        avg_pool_2x(bad)
+    if bad.ndim != 4:
+        with pytest.raises(ValueError):
+            upsample_2x(bad)
+
+
+def test_upsample_2x_repeats_each_pixel_into_a_two_by_two_block():
+    x = np.array([[[[1.0, 2.0], [3.0, 4.0]]]], dtype=np.float32)
+    out = upsample_2x(x)
+    assert out.shape == (1, 1, 4, 4) and out.dtype == np.float32
+    np.testing.assert_array_equal(out[0, 0], [[1, 1, 2, 2], [1, 1, 2, 2], [3, 3, 4, 4], [3, 3, 4, 4]])
+
+
+def test_upsampling_a_pooled_batch_gives_back_the_original_shape_and_pooling_it_again_changes_nothing():
+    rng = np.random.default_rng(1)
+    x = rng.uniform(-1, 1, (5, 1, 28, 28)).astype(np.float32)
+    back = upsample_2x(avg_pool_2x(x))
+    assert back.shape == x.shape
+    np.testing.assert_allclose(avg_pool_2x(back), avg_pool_2x(x), atol=1e-7)
 
 
 # pins

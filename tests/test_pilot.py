@@ -1,16 +1,23 @@
+import argparse
 import json
 import math
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+import torch
+
 from experiments import concurrency as cc
+from experiments import mnist_classifier as mc
 from experiments import pilot
+from scratchdiff.data import avg_pool_2x, upsample_2x
 from scratchdiff.nn import DiT, DiTConfig
 from scratchdiff.schedule import linear_betas, make_schedule
+from scratchdiff.train import load_run
 
 TINY = DiTConfig(image_size=8, patch=4, channels=1, d_model=16, n_layer=1, n_head=2, n_classes=3)
 S = make_schedule(linear_betas())
@@ -334,4 +341,251 @@ def test_the_plot_command_reads_the_saved_runs(tmp_path):
     (d / "result.json").write_text(json.dumps({"lr": 1e-3, "steps": 200}))
     assert pilot.main(["plot", "--out-dir", str(tmp_path), "--out", str(tmp_path / "f.png")]) == 0
     assert (tmp_path / "f.png").exists()
+
+
+def test_balanced_labels_counts():
+    y = pilot.balanced_labels(1000)
+    assert len(y) == 1000 and np.array_equal(np.bincount(y, minlength=10), np.full(10, 100))
+    assert np.array_equal(y[:12], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1])  # cycles, so a short grid row holds one of each class
+    assert np.array_equal(np.bincount(pilot.balanced_labels(25), minlength=10), [3, 3, 3, 3, 3, 2, 2, 2, 2, 2])
+    assert np.array_equal(pilot.balanced_labels(6, classes=3), [0, 1, 2, 0, 1, 2])
+
+
+@pytest.mark.parametrize("n,classes", [(0, 10), (-5, 10), (10, 0), (10, -1), (True, 10), (10, True), (2.5, 10)])
+def test_balanced_labels_refuses_nonsense(n, classes):
+    with pytest.raises(ValueError):
+        pilot.balanced_labels(n, classes)
+
+
+@pytest.mark.parametrize("samples,classifier,expect", [(0.80, 0.98, True), (0.79, 0.99, False), (0.9, 0.97, False), (1.0, 1.0, True),
+                                                       (0.7999, 0.98, False), (0.8, 0.9799, False), (0.0, 0.0, False)])
+def test_gate_decision_thresholds(samples, classifier, expect):
+    assert pilot.gate_decision(samples, classifier) is expect
+
+
+@pytest.mark.parametrize("samples,classifier", [(float("nan"), 0.99), (0.9, float("nan")), (1.1, 0.99), (0.9, 1.5), (-0.1, 0.99)])
+def test_gate_decision_refuses_values_that_are_not_shares(samples, classifier):
+    with pytest.raises(ValueError):
+        pilot.gate_decision(samples, classifier)
+
+
+GATE_CFG = DiTConfig(image_size=28, patch=14, channels=1, d_model=16, n_layer=1, n_head=2, n_classes=10)  # the classifier reads 28 by 28
+
+
+@pytest.fixture
+def classifier_file(tmp_path):
+    torch.manual_seed(0)
+    path = tmp_path / "classifier.pt"
+    mc.save(mc.Net(), path)  # untrained: the plumbing is under test, not its accuracy
+    return path
+
+
+def run_gate(tmp_path, classifier, *extra):
+    argv = ["gate", "--lr", "1e-3", "--ema", "0.9", "--steps", "6", "--n", "120", "--sample-steps", "3", "--classifier", str(classifier),
+            "--out-dir", str(tmp_path), "--synthetic", "--batch-size", "4", *extra]
+    return pilot.main(argv, cfg=GATE_CFG)
+
+
+def png_size(path):
+    raw = path.read_bytes()
+    return int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
+
+
+def test_the_gate_trains_samples_scores_and_writes_its_result(tmp_path, classifier_file):
+    assert run_gate(tmp_path, classifier_file) == 0
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert g["steps"] == 6 and g["n"] == 120 and g["lr"] == 1e-3 and g["ema_decay"] == 0.9 and g["budget_seconds"] is None
+    assert g["decision"] is False and g["sample_accuracy"] < 0.8 and g["classifier_accuracy"] < 0.98  # an untrained classifier
+    assert g["per_class_accuracy"] and len(g["per_class_accuracy"]) == 10 and g["thresholds"] == {"sample": 0.80, "classifier": 0.98}
+    assert g["guidance"] == 2.0 and g["sampler"] == "ddim" and g["eta"] == 0.0 and g["sample_steps"] == 3
+    assert g["train_seconds"] > 0 and g["sample_seconds"] > 0 and g["step_seconds"] is None
+    assert (tmp_path / "gate_run" / "ckpt.npz").exists()
+    cfg = load_run(tmp_path / "gate_run").config
+    assert (cfg.lr, cfg.steps, cfg.batch_size, cfg.ema_decays, cfg.p_uncond, cfg.objective) == (1e-3, 6, 4, (0.9,), 0.1, "eps")
+    assert png_size(tmp_path / "gate_samples.png") == (851, 851)  # 10 by 10 tiles of 28 pixels, each pixel drawn 3 by 3, plus gutters
+
+
+def test_the_gate_scores_the_classifier_on_the_test_images_and_each_class_on_its_samples(tmp_path, classifier_file, monkeypatch):
+    seen, labels = [], []
+    real = mc.class_accuracy
+    monkeypatch.setattr(mc, "class_accuracy", lambda net, x, y, **kw: seen.append(len(x)) or labels.append(np.asarray(y)) or real(net, x, y, **kw))
+    run_gate(tmp_path, classifier_file)
+    assert seen == [64, 120] + [12] * 10  # the 64 synthetic test images, then all samples, then 12 samples of each class
+    assert np.array_equal(labels[1], np.arange(120) % 10)  # the samples were drawn with these labels, in this order
+
+
+def test_the_gate_leaves_a_class_without_samples_empty(tmp_path, classifier_file):
+    argv = ["gate", "--lr", "1e-3", "--ema", "0.9", "--steps", "4", "--n", "5", "--sample-steps", "2", "--classifier", str(classifier_file),
+            "--out-dir", str(tmp_path), "--synthetic", "--batch-size", "4"]
+    assert pilot.main(argv, cfg=GATE_CFG) == 0
+    per_class = json.loads((tmp_path / "gate.json").read_text())["per_class_accuracy"]
+    assert len(per_class) == 10 and all(v is None for v in per_class[5:]) and all(v is not None for v in per_class[:5])
+
+
+def test_the_gate_keeps_the_machine_awake_while_it_trains(tmp_path, classifier_file, monkeypatch):
+    calls = []
+    monkeypatch.setattr(pilot, "_set_execution_state", calls.append)
+    run_gate(tmp_path, classifier_file)
+    assert calls == [0x80000001, 0x80000000]
+
+
+def test_the_gate_writes_its_grid_where_it_is_told(tmp_path, classifier_file):
+    run_gate(tmp_path, classifier_file, "--grid", str(tmp_path / "elsewhere" / "grid.png"))
+    assert (tmp_path / "elsewhere" / "grid.png").exists() and not (tmp_path / "gate_samples.png").exists()
+
+
+def param_count(model):
+    return sum(p.data.size for p in model.parameters())
+
+
+def test_the_gate_flags_set_the_model_width_and_depth(tmp_path, classifier_file):
+    assert run_gate(tmp_path, classifier_file, "--d-model", "32", "--n-layer", "2") == 0
+    run = load_run(tmp_path / "gate_run")
+    assert (run.config.model.d_model, run.config.model.n_layer, run.config.model.n_head) == (32, 2, 2)
+    assert len(run.model.blocks) == 2
+    assert param_count(run.model) == param_count(DiT(replace(GATE_CFG, d_model=32, n_layer=2)))
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert (g["d_model"], g["n_layer"], g["parameters"]) == (32, 2, param_count(run.model))
+
+
+def test_the_gate_keeps_the_default_model_size_without_the_flags(tmp_path, classifier_file):
+    run_gate(tmp_path, classifier_file)
+    run = load_run(tmp_path / "gate_run")
+    assert (run.config.model.d_model, run.config.model.n_layer) == (GATE_CFG.d_model, GATE_CFG.n_layer)
+    assert json.loads((tmp_path / "gate.json").read_text())["parameters"] == param_count(DiT(GATE_CFG))
+
+
+def test_each_gate_flag_works_alone(tmp_path, classifier_file):
+    run_gate(tmp_path, classifier_file, "--d-model", "32")
+    assert (load_run(tmp_path / "gate_run").config.model.d_model, load_run(tmp_path / "gate_run").config.model.n_layer) == (32, GATE_CFG.n_layer)
+    other = tmp_path / "other"
+    run_gate(other, classifier_file, "--n-layer", "2")
+    assert (load_run(other / "gate_run").config.model.d_model, load_run(other / "gate_run").config.model.n_layer) == (GATE_CFG.d_model, 2)
+
+
+def test_the_floor_argument_of_the_gate_rule_replaces_the_classifier_floor_only():
+    assert pilot.gate_decision(0.8, 0.95, 0.95) is True
+    assert pilot.gate_decision(0.8, 0.949, 0.95) is False
+    assert pilot.gate_decision(0.79, 0.99, 0.95) is False  # the sample rule does not move
+    assert pilot.gate_decision(0.8, 0.97) is False  # the default floor is still 0.98
+
+
+@pytest.mark.parametrize("floor", [float("nan"), -0.1, 1.5])
+def test_the_gate_rule_refuses_a_floor_that_is_not_a_share(floor):
+    with pytest.raises(ValueError, match="floor"):
+        pilot.gate_decision(0.9, 0.99, floor)
+
+
+def spy_on_class_accuracy(monkeypatch, result=None):
+    seen = []
+    real = mc.class_accuracy
+
+    def spy(net, x, y, **kw):
+        seen.append(np.asarray(x))
+        return real(net, x, y, **kw) if result is None else result(x)
+
+    monkeypatch.setattr(mc, "class_accuracy", spy)
+    return seen
+
+
+def test_the_pooled_gate_trains_on_half_size_images_and_scores_what_the_classifier_sees(tmp_path, classifier_file, monkeypatch):
+    seen = spy_on_class_accuracy(monkeypatch)
+    assert run_gate(tmp_path, classifier_file, "--pool-2x") == 0
+    run = load_run(tmp_path / "gate_run")
+    assert (run.config.model.image_size, run.config.model.patch) == (14, 2)
+    real_x = pilot._data(argparse.Namespace(synthetic=True), GATE_CFG)[2]
+    assert all(x.shape[1:] == (1, 28, 28) for x in seen)  # samples and digits both reach the classifier at 28 by 28
+    np.testing.assert_array_equal(seen[0], upsample_2x(avg_pool_2x(real_x)))  # test digits pooled, then upsampled
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert g["pooled"] is True and g["image_size"] == 14 and g["patch"] == 2
+    assert png_size(tmp_path / "gate_samples.png") == (851, 851)  # the grid shows what the classifier read
+
+
+def test_the_gate_does_not_pool_unless_asked(tmp_path, classifier_file, monkeypatch):
+    seen = spy_on_class_accuracy(monkeypatch)
+    run_gate(tmp_path, classifier_file)
+    np.testing.assert_array_equal(seen[0], pilot._data(argparse.Namespace(synthetic=True), GATE_CFG)[2])
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert g["pooled"] is False and (g["image_size"], g["patch"]) == (GATE_CFG.image_size, GATE_CFG.patch)
+    assert load_run(tmp_path / "gate_run").config.model.image_size == GATE_CFG.image_size
+
+
+@pytest.mark.parametrize("measured,floor", [(0.97, 0.97), (0.99, 0.98), (0.98, 0.98)])
+def test_the_pooled_gate_floor_is_the_measured_accuracy_but_never_above_098(tmp_path, classifier_file, monkeypatch, measured, floor):
+    spy_on_class_accuracy(monkeypatch, result=lambda x: measured if len(x) == 64 else 0.85)
+    run_gate(tmp_path, classifier_file, "--pool-2x")
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert g["classifier_accuracy"] == measured and g["thresholds"]["classifier"] == floor
+    assert g["sample_accuracy"] == 0.85 and g["decision"] is True
+
+
+def test_the_pooled_gate_still_needs_the_sample_rule(tmp_path, classifier_file, monkeypatch):
+    spy_on_class_accuracy(monkeypatch, result=lambda x: 0.9 if len(x) == 64 else 0.79)
+    run_gate(tmp_path, classifier_file, "--pool-2x")
+    assert json.loads((tmp_path / "gate.json").read_text())["decision"] is False
+
+
+def test_the_unpooled_gate_keeps_the_fixed_floor(tmp_path, classifier_file, monkeypatch):
+    spy_on_class_accuracy(monkeypatch, result=lambda x: 0.97 if len(x) == 64 else 0.9)
+    run_gate(tmp_path, classifier_file)
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert g["thresholds"]["classifier"] == 0.98 and g["decision"] is False
+
+
+@pytest.mark.parametrize("flag,value", [("--d-model", "33"), ("--d-model", "0"), ("--n-layer", "0"), ("--n-layer", "-1")])
+def test_the_gate_refuses_a_model_size_that_cannot_be_built(tmp_path, classifier_file, flag, value):
+    with pytest.raises(ValueError):
+        run_gate(tmp_path, classifier_file, flag, value)
+    assert not (tmp_path / "gate_run").exists()
+
+
+def test_the_gate_samples_with_the_ema_weights_and_the_planned_settings(tmp_path, classifier_file, monkeypatch):
+    seen = {}
+    real = pilot.generate
+
+    def spy(cfg, model, **kwargs):
+        seen["params"] = [p.data.copy() for p in model.parameters()]
+        seen["kwargs"] = kwargs
+        return real(cfg, model, **kwargs)
+
+    monkeypatch.setattr(pilot, "generate", spy)
+    run_gate(tmp_path, classifier_file)
+    assert seen["kwargs"] == {"n": 120, "steps": 3, "guidance": 2.0, "sampler": "ddim", "eta": 0.0, "seed": 0}
+    run = load_run(tmp_path / "gate_run")
+    with run.emas[0.9].applied(run.model):
+        shadow = [p.data.copy() for p in run.model.parameters()]
+    assert all(np.array_equal(a, b) for a, b in zip(seen["params"], shadow))
+    assert any(not np.array_equal(a.data, b) for a, b in zip(run.model.parameters(), shadow))  # the raw weights differ from the shadow
+
+
+def test_the_gate_defaults_are_the_planned_ones():
+    ns = pilot.build_parser().parse_args(["gate", "--lr", "2e-3", "--ema", "0.999"])
+    assert (ns.n, ns.sample_steps, ns.guidance, ns.budget_seconds) == (1000, 50, 2.0, 3600.0)
+
+
+def test_the_gate_takes_its_step_count_from_the_budget_when_no_steps_are_given(tmp_path, classifier_file, monkeypatch):
+    monkeypatch.setattr(pilot, "steps_under_load", lambda budget, jobs, cfg, **kw: (7, 1.5) if (budget, jobs) == (3600.0, 1) else (0, 0))
+    argv = ["gate", "--lr", "1e-3", "--ema", "0.9", "--n", "10", "--sample-steps", "3", "--classifier", str(classifier_file),
+            "--out-dir", str(tmp_path), "--synthetic", "--batch-size", "4"]
+    assert pilot.main(argv, cfg=GATE_CFG) == 0
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert g["steps"] == 7 and g["step_seconds"] == 1.5 and g["budget_seconds"] == 3600.0
+
+
+def test_the_gate_does_not_time_a_step_when_the_step_count_is_given(tmp_path, classifier_file, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("the step timing must not run when --steps is given")
+
+    monkeypatch.setattr(pilot, "steps_under_load", refuse)
+    assert run_gate(tmp_path, classifier_file) == 0
+    assert json.loads((tmp_path / "gate.json").read_text())["steps"] == 6
+
+
+def test_the_gate_checks_memory_and_the_classifier_file_before_training(tmp_path, classifier_file, monkeypatch):
+    with pytest.raises(FileNotFoundError, match="classifier"):
+        run_gate(tmp_path, tmp_path / "missing.pt")
+    monkeypatch.setattr(cc, "free_ram_mb", lambda: 800.0)
+    with pytest.raises(RuntimeError, match="memory"):
+        run_gate(tmp_path, classifier_file)
+    assert not (tmp_path / "gate_run").exists() and not (tmp_path / "gate.json").exists()
 

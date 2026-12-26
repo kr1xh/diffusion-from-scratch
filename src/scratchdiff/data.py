@@ -95,6 +95,27 @@ def to_unit_range(x: np.ndarray) -> np.ndarray:
     return (x.astype(np.float32) / np.float32(127.5) - np.float32(1.0))[:, None]
 
 
+def _batch_of_images(x) -> np.ndarray:
+    x = np.asarray(x)
+    if x.ndim != 4:
+        raise ValueError(f"expected images of shape (N, C, H, W), got shape {x.shape}")
+    return x
+
+
+def avg_pool_2x(x: np.ndarray) -> np.ndarray:
+    """(N, C, H, W) with even H and W to (N, C, H/2, W/2): the mean of each 2 by 2 block, in the input's dtype."""
+    x = _batch_of_images(x)
+    n, c, h, w = x.shape
+    if h % 2 or w % 2:
+        raise ValueError(f"height and width must be even to pool by 2, got {h} by {w}")
+    return x.reshape(n, c, h // 2, 2, w // 2, 2).mean(axis=(3, 5), dtype=x.dtype)
+
+
+def upsample_2x(x: np.ndarray) -> np.ndarray:
+    """(N, C, H, W) to (N, C, 2H, 2W): each pixel repeated into a 2 by 2 block."""
+    return np.repeat(np.repeat(_batch_of_images(x), 2, axis=2), 2, axis=3)
+
+
 def _bad_mirror(m) -> bool:
     if not isinstance(m, str):
         return True
