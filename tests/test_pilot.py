@@ -572,6 +572,15 @@ def test_the_gate_takes_its_step_count_from_the_budget_when_no_steps_are_given(t
     assert g["steps"] == 7 and g["step_seconds"] == 1.5 and g["budget_seconds"] == 3600.0
 
 
+def test_the_gate_does_not_time_a_step_when_the_step_count_is_given(tmp_path, classifier_file, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("the step timing must not run when --steps is given")
+
+    monkeypatch.setattr(pilot, "steps_under_load", refuse)
+    assert run_gate(tmp_path, classifier_file) == 0
+    assert json.loads((tmp_path / "gate.json").read_text())["steps"] == 6
+
+
 def test_the_gate_checks_memory_and_the_classifier_file_before_training(tmp_path, classifier_file, monkeypatch):
     with pytest.raises(FileNotFoundError, match="classifier"):
         run_gate(tmp_path, tmp_path / "missing.pt")
