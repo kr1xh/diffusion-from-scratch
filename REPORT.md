@@ -10,6 +10,8 @@ Hardware for every run: an AMD Ryzen 7 3700U laptop CPU (4 cores, 8 threads) wit
 | | Question | Answer |
 |---|---|---|
 | [1](#1-does-training-on-this-engine-follow-pytorch-and-how-much-slower-is-it) | Does training on this engine follow PyTorch? | In float64, yes: the largest loss gap in 300 steps is 1.9 × 10⁻¹⁴. In float32 it did not meet the rule I set in advance (6.2 × 10⁻⁵ against 10⁻⁵). PyTorch compared with copies of itself whose starting weights move by one rounding step opens gaps of the same size (8.5 × 10⁻⁵ to 1.8 × 10⁻⁴), so the rule was too tight for 300 steps. The engine takes about 1.5 times PyTorch's time per step. |
+| [Jobs](#running-training-jobs-side-by-side-on-this-laptop) | How many training jobs can share the laptop? | Three jobs at one thread each give 1.6 to 1.75 times the throughput of one job at four threads. This was measured on the default model. |
+| [Pilot](#pilot-gate-do-the-samples-read-as-the-requested-digit) | Which learning rate and EMA decay, and do the samples read as the requested digit? | Learning rate 2e-3 and EMA decay 0.999, where the decay is provisional because the shadows differ by about 0.3%. The default model on 28 by 28 images did not reach the 0.80 rule (0.262 after 2500 steps; a smaller model reached 0.659 after 6000). The smaller model on 14 by 14 pooled images passed at 0.971 after 6000 steps. One seed per run, and the classifier reads the samples repeated back to 28 by 28. |
 
 ---
 
@@ -131,7 +133,63 @@ The decay decides nothing. The three shadows differ by 0.2% to 0.3% inside each 
 - 2e-3 is the top of the grid and the loss was still falling as the rate went up. A higher rate may do better and was not tried.
 - The score is one fixed noise draw on 1024 test images. I did not measure how much it would move with a different draw.
 - The best rate after 2000 steps with a cosine decay to zero may differ from the best rate for the longer runs planned next.
-- A lower loss says nothing yet about the digits the model draws. The gate in the next step checks samples.
+- A lower loss says nothing yet about the digits the model draws. The next section checks samples.
 - The runs took 1.28 to 1.60 seconds per step against 1.25 in study 1, and the third run was the slowest. The laptop ran other software. The step count is fixed, so this changes the time and not the result.
 - Free memory was 1.8 to 2.7 GB when the sweep started, which only fits one job. A sweep worker peaks at about 1.36 GB, so three jobs need about 4.7 GB free with the 500 MB spare. This replaces the 3.6 GB estimate in the section above, which came from a worker that did no scoring.
 - The sweep can set its step count from a timing of 10 steps. My first attempt did, under heavy load from other programs (3.1 seconds per step), and would have trained 907 steps per run. I stopped it after 4 minutes and fixed the count at 2000 instead.
+
+---
+
+## Pilot gate: do the samples read as the requested digit?
+
+```
+python -m experiments.pilot gate --lr 2e-3 --ema 0.999 --steps 2500 --out-dir results/pilot
+python -m experiments.pilot gate --lr 2e-3 --ema 0.999 --steps 6000 --d-model 96 --n-layer 4 --out-dir results/pilot_fb1
+python -m experiments.pilot gate --lr 2e-3 --ema 0.999 --steps 6000 --d-model 96 --n-layer 4 --pool-2x --out-dir results/pilot_fb2
+```
+
+About 1 hour 41 minutes, 1 hour 47 minutes and 1 hour 16 minutes here, training and sampling together. Each run writes `gate.json` and a grid image to its output folder.
+
+**Setup.** Each run trains one fresh model with the settings the sweep chose (learning rate 2e-3, EMA decay 0.999, noise-prediction objective, linear schedule, batch size 64, seed 0), then draws 1000 samples, 100 for each digit, with the EMA weights. The sampler is DDIM with 50 steps, no added noise and guidance scale 2. The classifier from the earlier step reads every sample. The share it labels as the requested digit is the sample accuracy.
+
+I fixed the rule before the first run: the gate passes when the sample accuracy is at least 0.80 and the classifier scores at least 0.98 on real test digits. The 0.80 was a planning value and I did not change it. The step counts were set by hand and not from a time budget, because the timing estimate moves with whatever else the laptop is doing.
+
+The first run uses the default model on 28 by 28 images for 2500 steps, about an hour at the sweep's pace. When it failed I ran the two fallbacks in the order I had planned. The first makes the model smaller (width 96, 4 blocks). The second keeps that size and trains on images averaged over 2 by 2 blocks to 14 by 14, with patch size 2, which gives the same 49 patches per image. The classifier reads 28 by 28 images, so the samples and the real test digits are each repeated 2 by 2 back to full size before it sees them. For this run the classifier floor is the lower of 0.98 and its accuracy on real digits that were pooled and then upsampled. That accuracy is 0.9833, so the floor stayed at 0.98.
+
+| Run | Model | Images | Steps | Training time | Seconds per step | Samples read as requested | Classifier on real digits |
+|---|---|---|---|---|---|---|---|
+| 1 | width 128, 6 blocks, 1.87M parameters | 28 by 28 | 2500 | 4873 s | 1.95 | 0.262 | 0.989 |
+| 2 | width 96, 4 blocks, 0.73M parameters | 28 by 28 | 6000 | 6051 s | 1.01 | 0.659 | 0.989 |
+| 3 | width 96, 4 blocks, 0.72M parameters | 14 by 14 pooled | 6000 | 4178 s | 0.70 | 0.971 | 0.9833 |
+
+Sample accuracy by requested digit, 100 samples each:
+
+| Run | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 0.10 | 0.41 | 0.40 | 0.28 | 0.20 | 0.21 | 0.02 | 0.19 | 0.73 | 0.08 |
+| 2 | 0.96 | 0.88 | 0.57 | 0.69 | 0.52 | 0.30 | 0.75 | 0.73 | 0.84 | 0.35 |
+| 3 | 1.00 | 1.00 | 0.92 | 0.98 | 1.00 | 0.97 | 1.00 | 1.00 | 0.96 | 0.88 |
+
+![The first 100 samples of run 3, ten rows by ten columns, each column one requested digit from 0 to 9 and each row one sample of every digit](docs/figures/pilot_samples.png)
+
+The first 100 of the 1000 samples from run 3. Each column is one requested digit, 0 to 9 from left to right, and each row holds one sample of every digit. The scores use all 1000.
+
+![The first 100 samples of run 2, laid out the same way, mostly ragged strokes except the 0 and 1 columns](docs/figures/pilot_samples_28px.png)
+
+The same layout for run 2, the best of the full-size runs.
+
+**What the grids look like.** Run 1 gives scattered white blobs on black. The column for 1 shows thin vertical strokes that read as a 1, the column for 8 shows compact thick blobs, and the rest are speckled shapes with about the right amount of ink and no clean strokes. Run 2 is much closer. The 0 column is a ring in every row, the 1 column is a clean stroke, and the 7 and 3 columns are mostly recognisable. The 2, 4, 5, 8 and 9 columns are still ragged scribbles with broken or doubled strokes. In run 3 every column is the requested digit and readable at a glance. The 0, 1, 3, 5, 6 and 7 columns are clean in nearly every row, the 2 and 4 columns have a few broken or doubled strokes, and the 8 and 9 columns are the weakest, with some blobby 8s and some 9s with an extra stroke. Edges are slightly soft from the pooling.
+
+**Answer.** The gate passes at the second fallback. In run 3, 0.971 of 1000 samples read as the requested digit against the 0.80 rule, and the classifier met its floor. The full-size model did not pass: 0.262 with the default model in 2500 steps and 0.659 with the smaller model in 6000. Going from run 2 to run 3 changes the image size and, with it, the patch size from 4 to 2, which keeps 49 patches per image. Nothing else changes, so the move from 0.659 to 0.971 belongs to the half-size images as a whole and I cannot split it between the two. Going from run 1 to run 2 changes the model size and the step count together, so I cannot say how much of that gain each one brought.
+
+**Compute budget from these numbers.** Run 3 trained at 0.70 seconds per step and drew 1000 samples with 50 DDIM steps in 370 seconds. A 6000-step run of this model therefore takes about 70 minutes of training and 6 minutes of sampling with one job on this laptop. The default model at 28 by 28 ran at 1.3 to 1.6 seconds per step when the laptop was calm, and at 1.95 on average in run 1, which shared the laptop with another program. The concurrency measurement above used the default model, so I do not know how many jobs of the smaller model on 14 by 14 images fit on the 4 cores before they slow each other down. That needs measuring before the later studies are scheduled.
+
+**Why run 1 failed.** I tried to find out with the 2500-step model. Predicting the clean image in one step from a real digit with noise added, the classifier reads it correctly 97% to 99% of the time up to timestep 200, 70% at timestep 400 and 23% at timestep 600. So the model is good where the digit is still visible and weak at the middle noise levels where its identity gets decided. Sampling 100 images with 25 and with 50 sampler steps gave 0.29 and 0.30, so more sampler steps do not help. My best reading is that 2500 steps is too little training for the large-scale structure, which fits the score rising from 0.26 to 0.66 with 2.4 times the steps. I did not confirm it. The check at 100 and 250 sampler steps, with guidance 4, and from the middle of the path was stopped by the system for low memory and I did not rerun it.
+
+**Limits.**
+- One seed per run and 1000 samples per score. The standard error from the sample count alone is about 0.5 points at 0.971 and 1.5 points at 0.659. It does not cover the seed, which I did not vary.
+- The pass is at half resolution. The classifier reads 14 by 14 digits that were repeated back to 28 by 28, which look blurrier than real MNIST, and it scores 0.9833 on pooled real digits against 0.989 on full-size ones. The score says the classifier reads the samples as the requested digit, and nothing about how a person would rate them.
+- Learning rate 2e-3 and EMA decay 0.999 were chosen with the default model in 2000 steps. I did not check them again on the smaller model or on 14 by 14 images.
+- The step times are noisy. Run 1 shared the laptop with another program and ran between 1.56 and 3.5 seconds per step. The sweep's calm pace for the same model was 1.28 to 1.60. Run 2 ran between 0.83 and 1.09 seconds per step. The 0.70 for run 3 is one measurement.
+- The grids show only the first 100 samples.
+- The diagnosis of run 1 is incomplete, as described above.
