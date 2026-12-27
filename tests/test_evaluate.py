@@ -1,4 +1,5 @@
 import math
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -11,6 +12,8 @@ from scratchdiff.evaluate import (
     frechet_distance,
     gaussian_kl,
     gaussian_stats,
+    nearest_distance,
+    nn_report,
     vlb_terms,
 )
 from scratchdiff.nn import DiT, DiTConfig
@@ -364,3 +367,102 @@ def test_a_real_model_goes_through_the_bound_and_a_fresh_one_predicts_zero_noise
     fresh = bits_per_dim(model_fn_from(model), REAL, x0, y, np.random.default_rng(4), t_per_image=5)
     zero = bits_per_dim(lambda x_t, t, labels: np.zeros_like(x_t), REAL, x0, y, np.random.default_rng(4), t_per_image=5)
     assert np.isfinite(fresh) and fresh == pytest.approx(zero, rel=1e-5)  # the output layer starts at zero
+
+# ---- nearest-neighbour distance ----
+
+
+def brute_force(queries, reference):
+    q, r = queries.reshape(len(queries), -1), reference.reshape(len(reference), -1)
+    return np.array([min(math.sqrt(sum((a - b) ** 2 for a, b in zip(row, ref))) for ref in r) for row in q])
+
+
+def test_matches_a_brute_force_double_loop():
+    rng = np.random.default_rng(20)
+    q, r = rng.standard_normal((7, 1, 3, 3)), rng.standard_normal((11, 1, 3, 3))
+    assert np.allclose(nearest_distance(q, r), brute_force(q, r), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 5, 7, 8, 256])
+def test_chunk_size_does_not_change_the_answer(chunk):
+    rng = np.random.default_rng(21)
+    q, r = rng.standard_normal((7, 5)), rng.standard_normal((30, 5))
+    assert np.allclose(nearest_distance(q, r, chunk=chunk), nearest_distance(q, r, chunk=256), rtol=0, atol=1e-12)
+
+
+def test_a_row_present_in_the_reference_has_distance_zero():
+    r = np.random.default_rng(22).standard_normal((40, 196)) * 1000.0 + 5000.0  # wide rows far from the origin, where a squared-norm shortcut loses digits
+    assert np.all(nearest_distance(r[[3, 0, 39]], r) == 0.0)
+
+
+def test_images_are_flattened_and_the_result_is_one_float64_per_query():
+    rng = np.random.default_rng(23)
+    q, r = rng.standard_normal((4, 1, 4, 4)).astype(np.float32), rng.standard_normal((9, 1, 4, 4)).astype(np.float32)
+    d = nearest_distance(q, r)
+    assert d.shape == (4,) and d.dtype == np.float64
+    assert np.allclose(d, nearest_distance(q.reshape(4, 16), r.reshape(9, 16)))
+
+
+@settings(max_examples=40, deadline=None)
+@given(st.integers(1, 6), st.integers(1, 6), st.integers(1, 4), st.integers(0, 2**31 - 1))
+def test_the_distance_lies_between_zero_and_the_distance_to_any_one_row(nq, nr, d, seed):
+    rng = np.random.default_rng(seed)
+    q, r = rng.standard_normal((nq, d)), rng.standard_normal((nr, d))
+    dist = nearest_distance(q, r)
+    assert np.all(dist >= 0) and np.all(dist <= np.linalg.norm(q - r[0], axis=1) + 1e-12)
+
+
+def test_memory_stays_flat_in_the_number_of_queries():
+    rng = np.random.default_rng(24)
+    q, r = rng.standard_normal((3000, 4)), rng.standard_normal((3000, 4))
+    tracemalloc.start()
+    nearest_distance(q, r, chunk=64)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 1.5 * 64 * len(r) * 8  # one block of scores, where a full 3000 by 3000 matrix of float64 is 72 MB
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "8"])
+def test_refuses_a_chunk_that_is_not_a_positive_integer(bad):
+    x = np.zeros((3, 2))
+    with pytest.raises(ValueError, match="chunk"):
+        nearest_distance(x, x, chunk=bad)
+
+
+def test_refuses_shape_mismatch_and_non_finite():
+    good = np.zeros((3, 4))
+    with pytest.raises(ValueError, match="same width"):
+        nearest_distance(good, np.zeros((3, 5)))
+    for bad in (np.array([[0.0, np.nan, 0.0, 0.0]]), np.array([[0.0, np.inf, 0.0, 0.0]])):
+        with pytest.raises(ValueError, match="queries must be finite"):
+            nearest_distance(bad, good)
+        with pytest.raises(ValueError, match="reference must be finite"):
+            nearest_distance(good, bad)
+    for empty_or_flat in (np.zeros((0, 4)), np.zeros(4)):
+        with pytest.raises(ValueError, match="queries must be"):
+            nearest_distance(empty_or_flat, good)
+        with pytest.raises(ValueError, match="reference must be"):
+            nearest_distance(good, empty_or_flat)
+
+
+def test_report_flags_exact_copies():
+    rng = np.random.default_rng(25)
+    train, test = rng.standard_normal((200, 1, 4, 4)), rng.standard_normal((100, 1, 4, 4))
+    report = nn_report(train[:50], train, test)
+    assert report["share_below_test_p1"] == 1.0 and report["median_samples"] == 0.0 and report["median_test"] > 0.0
+
+
+def test_report_does_not_flag_samples_far_from_the_training_set():
+    rng = np.random.default_rng(26)
+    train, test = rng.standard_normal((200, 8)), rng.standard_normal((100, 8))
+    report = nn_report(test + 100.0, train, test)
+    assert report["share_below_test_p1"] == 0.0 and report["median_samples"] > report["median_test"]
+
+
+def test_report_hand_values():
+    train, test = np.array([[0.0], [10.0]]), np.array([[1.0], [9.0], [3.0], [7.0]])  # test distances 1, 1, 3, 3: first percentile 1, median 2
+    samples = np.array([[0.5], [5.5], [10.0], [1.0]])  # sample distances 0.5, 4.5, 0 and exactly 1, which is not below the percentile
+    report = nn_report(samples, train, test)
+    assert set(report) == {"median_samples", "median_test", "share_below_test_p1"}
+    assert report["median_samples"] == 0.75 and report["median_test"] == 2.0
+    assert report["share_below_test_p1"] == 0.5
+    assert all(type(v) is float for v in report.values())
