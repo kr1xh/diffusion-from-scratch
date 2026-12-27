@@ -141,7 +141,7 @@ Data: MNIST, downloaded by a script that checks a pinned SHA-256 after the first
 
 All metrics are computed on 28 by 28 images in [-1, 1] and are comparable only inside this repo.
 
-1. FID-M: Fréchet distance between Gaussians fitted to the 128-wide penultimate features of a small CNN classifier trained once on MNIST (PyTorch, `experiments/` only, fixed seed, accuracy reported, expected above 99 percent). The Fréchet maths is in `src/` in NumPy with a symmetric square root, tested against scipy.
+1. FID-M: Fréchet distance between Gaussians fitted to the 128-wide penultimate features of a small CNN classifier trained once on MNIST (PyTorch, `experiments/` only, fixed seed, accuracy reported: 0.989 on the 28 by 28 digits, 0.985 on the pooled 14 by 14 ones). The Fréchet maths is in `src/` in NumPy with a symmetric square root, tested against closed forms and an independent eigenvalue route.
 2. Class accuracy: the classifier's accuracy on samples generated for a given label. It measures how well the conditioning works.
 3. Bits per dimension: a Monte Carlo estimate of the variational bound with the DDPM discrete decoder, on the DDPM-family models only, using 20 random timesteps on each of 2000 held-out images. It needs no outside network. Flow models have no bound here and report not applicable.
 4. Nearest-neighbour distance to the training set, compared with the same distance for held-out test images. It shows whether samples are copies.
@@ -289,7 +289,7 @@ Measured in the pilot: 0.70 s per training step for this model (4178 s for 6000 
 | Study 6 (one smaller model, five step counts on two models) | about 3.7 |
 | Phases 4 and 6 | about 27 |
 
-Free memory on this machine swings between 0.6 and 1.8 GB and one training job needs about 1.4 GB, so the wall-clock estimate equals the CPU hours until the concurrency measurement shows that more than one job fits. Phase 4 is then about 19 hours of mostly overnight runs.
+Free memory on this machine swings between 0.6 and 3.0 GB. One small-model job peaks at 699 MB and the command asks for 1250 MB free to start it, so one job runs at a time and the wall-clock estimate equals the CPU hours. Step times of 0.7 to 1.0 seconds put Phase 4 at about 19 to 24 hours of mostly overnight runs.
 
 ### 13.4 Study 4
 
