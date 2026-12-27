@@ -462,7 +462,8 @@ def test_report_hand_values():
     train, test = np.array([[0.0], [10.0]]), np.array([[1.0], [9.0], [3.0], [7.0]])  # test distances 1, 1, 3, 3: first percentile 1, median 2
     samples = np.array([[0.5], [5.5], [10.0], [1.0]])  # sample distances 0.5, 4.5, 0 and exactly 1, which is not below the percentile
     report = nn_report(samples, train, test)
-    assert set(report) == {"median_samples", "median_test", "share_below_test_p1"}
+    assert set(report) == {"median_samples", "median_test", "share_below_test_p1", "test_p1"}
+    assert report["test_p1"] == 1.0  # the threshold itself, so a value of 0 (a blind check) shows in the numbers
     assert report["median_samples"] == 0.75 and report["median_test"] == 2.0
     assert report["share_below_test_p1"] == 0.5
     assert all(type(v) is float for v in report.values())

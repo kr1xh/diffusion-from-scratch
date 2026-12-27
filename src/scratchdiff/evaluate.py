@@ -186,10 +186,13 @@ def nn_report(samples, train, test) -> dict[str, float]:
 
     `share_below_test_p1` is the share of samples nearer to the training set than the first percentile of the test
     images' own nearest distances. About 0.01 means samples are as far from training images as new real ones are.
+    	est_p1 is that threshold. At 0 the strict comparison finds nothing, so the share says nothing.
     """
     d_samples, d_test = nearest_distance(samples, train), nearest_distance(test, train)
+    p1 = float(np.percentile(d_test, 1))
     return {
         "median_samples": float(np.median(d_samples)),
         "median_test": float(np.median(d_test)),
-        "share_below_test_p1": float(np.mean(d_samples < np.percentile(d_test, 1))),
+        "share_below_test_p1": float(np.mean(d_samples < p1)),
+        "test_p1": p1,
     }
