@@ -85,19 +85,7 @@ def jobs_that_fit(free_mb: float, asked: int, job_mb: float = JOB_MB, floor_mb: 
 
 def peak_rss_mb() -> float:
     """The most physical memory this process has held, in MB."""
-    if sys.platform == "win32":
-        class Counters(ctypes.Structure):
-            _fields_ = [("cb", ctypes.c_ulong), ("faults", ctypes.c_ulong), ("peak_ws", ctypes.c_size_t)] + [
-                (f"f{i}", ctypes.c_size_t) for i in range(7)]
-        c = Counters(cb=ctypes.sizeof(Counters))
-        kernel32, psapi = ctypes.windll.kernel32, ctypes.windll.psapi
-        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(Counters), ctypes.c_ulong]
-        if not psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(c), c.cb):
-            raise OSError("GetProcessMemoryInfo failed")
-        return c.peak_ws / 2**20
-    import resource
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024  # kilobytes on Linux
+    return cc.peak_rss_mb()
 
 
 ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
