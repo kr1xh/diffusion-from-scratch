@@ -31,7 +31,7 @@ CORES = 4
 MIN_FREE_MB = 500
 WARMUP = 2
 DEFAULT_JOB_MB = 1400.0  # peak of one default-size worker on real MNIST, with a little spare
-SMALL_JOB_MB = 700.0  # peak of one small-model worker on real MNIST (665 MB measured), with a little spare
+SMALL_JOB_MB = 750.0  # peaks on real MNIST: 665 MB bare worker, 699 MB sweep worker, 530 MB gate scoring job; plus spare
 
 
 def default_threads(jobs: int) -> int:
