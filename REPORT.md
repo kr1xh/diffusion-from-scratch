@@ -12,6 +12,7 @@ Hardware for every run: an AMD Ryzen 7 3700U laptop CPU (4 cores, 8 threads) wit
 | [1](#1-does-training-on-this-engine-follow-pytorch-and-how-much-slower-is-it) | Does training on this engine follow PyTorch? | In float64, yes: the largest loss gap in 300 steps is 1.9 × 10⁻¹⁴. In float32 it did not meet the rule I set in advance (6.2 × 10⁻⁵ against 10⁻⁵). PyTorch compared with copies of itself whose starting weights move by one rounding step opens gaps of the same size (8.5 × 10⁻⁵ to 1.8 × 10⁻⁴), so the rule was too tight for 300 steps. The engine takes about 1.5 times PyTorch's time per step. |
 | [Jobs](#running-training-jobs-side-by-side-on-this-laptop) | How many training jobs can share the laptop? | Three jobs at one thread each give 1.6 to 1.75 times the throughput of one job at four threads. This was measured on the default model. |
 | [Pilot](#pilot-gate-do-the-samples-read-as-the-requested-digit) | Which learning rate and EMA decay, and do the samples read as the requested digit? | Learning rate 2e-3 and EMA decay 0.999, where the decay is provisional because the shadows differ by about 0.3%. The default model on 28 by 28 images did not reach the 0.80 rule (0.262 after 2500 steps; a smaller model reached 0.659 after 6000). The smaller model on 14 by 14 pooled images passed at 0.971 after 6000 steps. One seed per run, and the classifier reads the samples repeated back to 28 by 28. |
+| [Small pilot](#pilot-on-the-small-model-learning-rate-ema-decay-and-the-gate) | Do the learning rate and EMA decay hold on the small model, and do its samples read as the requested digit? | Learning rate 4e-3, the top of the grid, with EMA decay 0.999. The decay still decides nothing. 0.990 of 1000 samples read as the requested digit against the 0.80 rule. |
 
 ---
 
@@ -146,7 +147,7 @@ I fixed the choice rule before the run. It looks at the shadows only and takes t
 
 **Answer.** The rule picks learning rate 2e-3 with EMA decay 0.999 (loss 0.03870). The learning rate decides it. The loss falls at each higher rate: 2e-3 scores 16% below 5e-4 and 7% below 1e-3. The smoothed training curves in the figure keep the same order at all 200 logged points, with 2e-3 lowest.
 
-The decay decides nothing. The three shadows differ by 0.2% to 0.3% inside each run, and the raw weights score slightly better than every shadow (by 0.05% to 0.07% against the best one). The shadow with the lowest loss is 0.99 at 2e-3 (0.03862). The rule took 0.999 only because all three shadows sit within 2% of that. With the warm-up formula `min(max, (1 + n) / (10 + n))` the decay reaches 0.99 at about step 890, 0.995 at about step 1790 and 0.999 at about step 8990, so in 2000 steps the 0.995 and 0.999 shadows are almost the same average. The EMA choice is provisional and I will check it again on the longer runs.
+The decay decides nothing. The three shadows differ by 0.2% to 0.3% inside each run, and the raw weights score slightly better than every shadow (by 0.05% to 0.07% against the best one). The shadow with the lowest loss is 0.99 at 2e-3 (0.03862). The rule took 0.999 only because all three shadows sit within 2% of that. With the warm-up formula `min(max, (1 + n) / (10 + n))` the decay reaches 0.99 at about step 890, 0.995 at about step 1790 and 0.999 at about step 8990, so in 2000 steps the 0.995 and 0.999 shadows are almost the same average. The EMA choice is provisional and I will check it again on the longer runs. (I did, in the section on the small model below: the decay still decides nothing.)
 
 **Limits.**
 - Each learning rate has one run with one seed. I did not measure how much the loss moves between seeds, so the 7% gap between 1e-3 and 2e-3 may not hold with another seed. The 16% gap to 5e-4 is more likely to. Sharing the seed means the three runs see identical batches, which makes the comparison paired.
@@ -209,7 +210,59 @@ The same layout for run 2, the best of the full-size runs.
 **Limits.**
 - One seed per run and 1000 samples per score. The standard error from the sample count alone is about 0.5 points at 0.971 and 1.5 points at 0.659. It does not cover the seed, which I did not vary.
 - The pass is at half resolution. The classifier reads 14 by 14 digits that were repeated back to 28 by 28, which look blurrier than real MNIST, and it scores 0.9833 on pooled real digits against 0.989 on full-size ones. The score says the classifier reads the samples as the requested digit, and nothing about how a person would rate them.
-- Learning rate 2e-3 and EMA decay 0.999 were chosen with the default model in 2000 steps. I did not check them again on the smaller model or on 14 by 14 images.
+- Learning rate 2e-3 and EMA decay 0.999 were chosen with the default model in 2000 steps. I did not check them again on the smaller model or on 14 by 14 images here. The section on the small model below does.
 - The step times are noisy. Run 1 shared the laptop with another program and ran between 1.56 and 3.5 seconds per step. The sweep's calm pace for the same model was 1.28 to 1.60. Run 2 ran between 0.83 and 1.09 seconds per step. The 0.70 for run 3 is one measurement.
 - The grids show only the first 100 samples.
 - The diagnosis of run 1 is incomplete, as described above.
+
+---
+
+## Pilot on the small model: learning rate, EMA decay and the gate
+
+```
+python -m experiments.pilot sweep --small --steps 6000 --lrs 1e-3 2e-3 4e-3 --emas 0.99 0.995 0.999 --parallel 1 --wait-minutes 30 --out-dir results/pilot_small
+python -m experiments.pilot plot --out-dir results/pilot_small --out docs/figures/pilot_small_loss.png --title "Training loss in the small-model runs"
+python -m experiments.pilot gate --small --run results/pilot_small/lr_0.004 --ema 0.999 --out-dir results/gate_small
+```
+
+The sweep took 4 hours 18 minutes with one run at a time, and scoring the winner took about 9 minutes. The raw numbers go to `results/pilot_small/` and `results/gate_small/`.
+
+**Setup.** The first pilot chose learning rate 2e-3 and EMA decay 0.999 on the default model in 2000 steps. The studies in this phase train the small model (width 96, 4 blocks, 723,844 parameters) for 6000 steps on 14 by 14 digits, which are the 28 by 28 digits averaged over 2 by 2 blocks and rounded back to the 256 grey levels. So I checked both settings again on that model and that data. The recipe is the first pilot's: noise-prediction objective, linear schedule, 10% of labels dropped, batch size 64, a 100-step warm-up, cosine decay to zero and gradient clipping at 1.0. There is one run per learning rate, all with seed 0, so they see the same batches and the same noise. Each run keeps EMA shadows with decay 0.99, 0.995 and 0.999. The raw weights and each shadow are scored on the first 1024 test images, pooled and rounded the same way, with fixed noise, evenly spaced timesteps and the true labels.
+
+The choice rule is the one from the first pilot, and I wrote it into the issue before the run. It looks at the shadows only and takes the lowest loss. Among settings within 2% of that loss it takes the lowest learning rate, and then the larger decay.
+
+| Learning rate | Raw weights | EMA 0.99 | EMA 0.995 | EMA 0.999 |
+|---|---|---|---|---|
+| 1e-3 | 0.04678 | 0.04678 | 0.04679 | 0.04709 |
+| 2e-3 | 0.04159 | 0.04160 | 0.04160 | 0.04172 |
+| 4e-3 | 0.03946 | 0.03946 | 0.03947 | 0.03960 |
+
+![Training loss against step for the three small-model runs on a log axis](docs/figures/pilot_small_loss.png)
+
+**Answer.** The rule picks learning rate 4e-3 with EMA decay 0.999 (loss 0.03960). The learning rate decides it. The chosen setting is 15% below the best shadow at 1e-3 (0.04678) and 5% below the best shadow at 2e-3 (0.04160). In the figure the smoothed training curves start to separate around step 2000, and 4e-3 is lowest at the end. The figure shows the training loss, and the table shows the test loss of the weights at the end.
+
+The decay decides nothing again. The three shadows differ by 0.3% to 0.7% inside each run, and the raw weights score the same as or slightly better than every shadow (at 4e-3 they match the 0.99 shadow, 0.03946). The rule took 0.999 only because all three shadows sit within 2% of the best one. With the warm-up formula `min(max, (1 + n) / (10 + n))` the 0.999 shadow has a decay of 0.9985 at step 6000 and never reaches its cap in these runs. I did not test why the shadows add nothing here. The rate decays to zero at the end, so the raw weights may already be steady.
+
+**The gate on the winner.** I scored the 4e-3 run with the same rule as before. It draws 1000 samples, 100 for each digit, with the EMA 0.999 weights, DDIM with 50 steps, no added noise and guidance scale 2, and the classifier trained on pooled digits reads them. The samples and the real test digits are each repeated 2 by 2 back to 28 by 28 before it sees them. The classifier scores 0.9847 on real digits that went through the same steps, against the floor of 0.98. The gate passes when at least 0.80 of the samples read as the requested digit.
+
+0.990 of the 1000 samples read as the requested digit. By digit:
+
+| 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+|---|---|---|---|---|---|---|---|---|---|
+| 1.00 | 1.00 | 0.98 | 1.00 | 1.00 | 0.96 | 1.00 | 1.00 | 0.99 | 0.97 |
+
+![The first 100 samples of the 4e-3 run, ten rows by ten columns, each column one requested digit from 0 to 9 and each row one sample of every digit](docs/figures/pilot_small_samples.png)
+
+The first 100 of the 1000 samples, laid out as in the first gate. Every column reads as its digit. The strokes are blocky, as expected at 14 by 14. The 0, 1 and 3 columns are clean. Several samples in the 4, 8 and 9 columns have thin or broken strokes, such as a gap in the loop of a 9 or a split ring on an 8. The 7 in the fourth row is a faint thin stroke that looks closer to a 1 to me, and the 7 column still scored 1.00. The scores use all 1000 samples.
+
+The earlier gate run on the same model and image size (run 3, learning rate 2e-3, data pooled without rounding) scored 0.971. The two runs also differ in the classifier and in the rounding, so the rise to 0.990 cannot be put down to the learning rate alone.
+
+**Limits.**
+- Each learning rate has one run with one seed. I did not measure how much the loss moves between seeds, so the 5% gap between 2e-3 and 4e-3 may not hold with another seed. The 15% gap to 1e-3 is more likely to.
+- 4e-3 is the top of the grid again, and the loss still fell as the rate went up. The gain from each doubling shrank from 15% to 5%, but I did not try a higher rate and I did not extend the grid.
+- The rate and decay were chosen on the noise-prediction objective with the linear schedule only. The cosine schedule and the flow arm of study 3 inherit them, so a gap between arms may partly be a learning-rate effect. The flow arm may prefer another rate.
+- The score is one fixed noise draw on 1024 test images, and I did not measure how much it moves with another draw.
+- One seed and 1000 samples for the gate. The standard error from the sample count alone is about 0.3 points at 0.990. It does not cover the seed. The grid shows only the first 100 samples.
+- The classifier reads blurry 14 by 14 digits repeated 2 by 2. Its 0.9847 on real digits is 0.47 points above the 0.98 floor.
+- The sweep ran at 0.75 to 0.92 seconds per step with other programs open and 1.7 to 3.0 GB of free memory. Each run peaked at 699 MB over all 6000 steps, the same as the 300-step probe, so the 750 MB job size used to start jobs holds.
+- My job launcher stopped the first attempt at the gate when free memory on the laptop ran low, about 3 minutes in and with 2693 MB free when it started. That says nothing about the job's own memory use, which peaked at 531 MB in the finished run. Nothing was written. I ran the same command again 50 minutes later and it finished, with 1329 MB free when it started.

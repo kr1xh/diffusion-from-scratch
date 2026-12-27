@@ -266,8 +266,8 @@ def load_runs(out_dir: Path) -> list[tuple[float, np.ndarray, np.ndarray]]:
     return sorted(runs, key=lambda r: r[0])
 
 
-def plot(out_dir: Path, out: Path) -> None:
-    """Training loss against step for each run in `out_dir`, one line per learning rate, labelled at the line ends."""
+def plot(out_dir: Path, out: Path, title: str = "Training loss in the pilot runs"):
+    """Training loss against step for each run in `out_dir`, one line per learning rate, labelled at the line ends. Returns the figure."""
     from matplotlib.figure import Figure
     runs = load_runs(out_dir)
     if not runs:
@@ -294,7 +294,7 @@ def plot(out_dir: Path, out: Path) -> None:
                     fontsize=8.5, annotation_clip=False)
     ax.set_xlabel("Training step", color=soft)
     ax.set_ylabel("Training loss (log axis)", color=soft)
-    ax.set_title("Training loss in the pilot runs", loc="left", color=ink, fontsize=11)
+    ax.set_title(title, loc="left", color=ink, fontsize=11)
     ax.grid(axis="y", color="#e6e6e6", lw=0.6)
     ax.tick_params(colors=soft, labelsize=8)
     for side in ("top", "right"):
@@ -309,6 +309,7 @@ def plot(out_dir: Path, out: Path) -> None:
     fig.subplots_adjust(left=0.1, right=0.88, top=0.92, bottom=0.22)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=100)
+    return fig
 
 
 def _data(args, cfg: DiTConfig):
@@ -445,6 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl = sub.add_parser("plot", help="draw the loss curves of the finished runs")
     pl.add_argument("--out-dir", type=Path, default=Path("results/pilot"))
     pl.add_argument("--out", type=Path, default=Path("docs/figures/pilot_loss.png"))
+    pl.add_argument("--title", default="Training loss in the pilot runs")
     ga = sub.add_parser("gate", help="train a fresh model, sample it and ask the classifier if the digits read as their class")
     ga.add_argument("--lr", type=float, help="learning rate to train with (not used with --run, which reads it from the run)")
     ga.add_argument("--ema", type=float, required=True, help="decay of the EMA shadow to sample with")
@@ -474,7 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None, *, cfg: DiTConfig | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "plot":
-        plot(args.out_dir, args.out)
+        plot(args.out_dir, args.out, args.title)
         return 0
     if args.cmd == "run":
         model_cfg = DiTConfig(**json.loads(args.cfg))
