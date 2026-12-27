@@ -119,7 +119,7 @@ python -m experiments.concurrency --small --jobs 1 2 3 --steps 40
 
 **Limits.**
 - Two runs of 40 steps each, one job each. The step times of 1.00 and 0.88 seconds are above the 0.70 seconds per step averaged over the 6000-step gate run. I did not find out why: other programs were open, the timed window is short and only 2 warm-up steps came before it, and any of these may add to the step time. I plan the 6000-step models at 0.7 to 1.0 seconds per step, which is 1.2 to 1.7 hours each. At 1.0 the nine models of study 3 take about 15 hours of training, not the 10.5 hours of the plan.
-- The 700 MB figure used to pick job counts is the measured peak of 665 MB plus a little spare.
+- The 700 MB figure used to pick job counts was the measured peak of 665 MB plus a little spare. A later 300-step probe of the learning-rate check measured a sweep worker at 699 MB (it also computes the test loss of each EMA shadow) and the gate scoring job at 530 MB, so the figure is now 750 MB. One job then needs 1250 MB free and two need 2000 MB.
 
 ---
 

@@ -212,3 +212,7 @@ def test_the_command_says_so_when_no_run_leaves_enough_ram(tmp_path, monkeypatch
     out = tmp_path / "c.json"
     assert cc.main(["--jobs", "1", "--out", str(out), "--synthetic"], cfg=TINY) == 0
     assert json.loads(out.read_text())["best"] is None and "every run left under 500 MB" in capsys.readouterr().out
+
+def test_the_small_job_size_covers_the_measured_peaks_with_spare():
+    worker_peak, gate_peak = 699.0, 530.0  # a 300-step small sweep worker and the 1000-sample gate job, real MNIST (REPORT)
+    assert cc.SMALL_JOB_MB >= 1.05 * max(worker_peak, gate_peak)
