@@ -9,9 +9,13 @@ import urllib.request
 import numpy as np
 import pytest
 
+from hypothesis import given
+from hypothesis import strategies as st
+from hypothesis.extra.numpy import arrays
+
 from scratchdiff import data
-from scratchdiff.data import (FILES, MIRRORS, Mnist, avg_pool_2x, ensure_mnist, load_mnist, main, parse_idx, pin, to_unit_range,
-                              upsample_2x)
+from scratchdiff.data import (FILES, MIRRORS, Mnist, avg_pool_2x, ensure_mnist, load_mnist, main, parse_idx, pin, round_to_levels,
+                              to_small, to_unit_range, upsample_2x)
 
 NAMES = ("train-images-idx3-ubyte.gz", "train-labels-idx1-ubyte.gz", "t10k-images-idx3-ubyte.gz", "t10k-labels-idx1-ubyte.gz")
 
@@ -569,6 +573,67 @@ def test_upsampling_a_pooled_batch_gives_back_the_original_shape_and_pooling_it_
     back = upsample_2x(avg_pool_2x(x))
     assert back.shape == x.shape
     np.testing.assert_allclose(avg_pool_2x(back), avg_pool_2x(x), atol=1e-7)
+
+
+# the 256-level grid
+
+LEVELS = to_unit_range(np.arange(256, dtype=np.uint8).reshape(1, 16, 16)).ravel()
+UNIT = arrays(np.float32, st.integers(1, 40), elements=st.floats(-1, 1, width=32))
+
+
+@given(UNIT)
+def test_round_to_levels_lands_on_the_grid(x):
+    assert np.isin(round_to_levels(x), LEVELS).all()
+
+
+@given(UNIT)
+def test_round_to_levels_moves_a_value_at_most_half_a_level(x):
+    assert np.abs(round_to_levels(x) - x).max() <= 1 / 255 + 1e-6
+
+
+@given(UNIT)
+def test_round_to_levels_is_idempotent(x):
+    once = round_to_levels(x)
+    np.testing.assert_array_equal(round_to_levels(once), once)
+
+
+def test_round_to_levels_keeps_both_ends_and_the_shape_and_dtype():
+    x = np.array([[[[-1.0, 1.0], [0.0, 0.5]]]], dtype=np.float32)
+    out = round_to_levels(x)
+    assert out.shape == x.shape and out.dtype == np.float32
+    assert out[0, 0, 0, 0] == -1.0 and out[0, 0, 0, 1] == 1.0
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, 1.001, -1.001])
+def test_round_to_levels_refuses_nan_and_out_of_range(bad):
+    with pytest.raises(ValueError):
+        round_to_levels(np.array([0.0, bad], dtype=np.float32))
+
+
+def test_to_small_has_shape_n_1_14_14_and_is_on_the_grid():
+    x = np.random.default_rng(0).integers(0, 256, (3, 28, 28)).astype(np.uint8)
+    out = to_small(x)
+    assert out.shape == (3, 1, 14, 14) and out.dtype == np.float32
+    assert np.isin(out, LEVELS).all()
+
+
+def test_to_small_of_a_constant_digit_is_that_level():
+    x = np.full((2, 28, 28), 200, dtype=np.uint8)
+    np.testing.assert_array_equal(to_small(x), to_unit_range(x)[:, :, :14, :14])
+
+
+def test_to_small_rounds_the_pooled_mean_of_a_block():
+    x = np.zeros((1, 2, 2), dtype=np.uint8)
+    x[0, 0, 0] = 3
+    x[0, 0, 1] = 4  # block sum 7, mean 1.75 levels: nearest is level 2 (floor would give 1)
+    assert to_small(x)[0, 0, 0, 0] == LEVELS[2]
+
+
+@pytest.mark.parametrize("bad", [np.zeros((1, 27, 28), np.uint8), np.zeros((1, 28, 27), np.uint8), np.zeros((28, 28), np.uint8),
+                                 np.zeros((1, 28, 28), np.float32)])
+def test_to_small_refuses_odd_sizes_and_wrong_types(bad):
+    with pytest.raises(ValueError):
+        to_small(bad)
 
 
 # pins
