@@ -249,3 +249,48 @@ Only papers the repo rests on. The venues of Improved DDPM, DiT, Flow Matching a
 | Lipman et al., Flow Matching for Generative Modeling | 2210.02747 | flow objective and samplers, studies 3 and 4 |
 | Liu, Gong, Liu, Flow Straight and Fast: Learning to Generate and Transfer Data with Rectified Flow | 2209.03003 | the linear-path flow objective in `losses.py` |
 | Heusel et al., GANs Trained by a Two Time-Scale Update Rule Converge to a Local Nash Equilibrium, NeurIPS 2017 | 1706.08500 | Fréchet distance in `evaluate.py` |
+
+## 13. Amendment, 2026-12-26
+
+The pilot gate passed only at the end of its fallback ladder. With the default model (width 128, 6 blocks, 28 by 28 images), 0.262 of the gate samples were read as the requested digit after 2500 steps. Width 96 with 4 blocks at 28 by 28 reached 0.659 after 6000 steps. Width 96 with 4 blocks on 2 by 2 average-pooled 14 by 14 images with patch 2 reached 0.971 after 6000 steps (REPORT.md, "Pilot gate"). Sections 5 to 8 and 11 above assume the default model on 28 by 28 images. Where they differ, this section applies.
+
+### 13.1 Decisions
+
+1. The later studies and the demo use the 96 wide, 4 block model on 14 by 14 images with patch 2 (49 tokens, 723,844 parameters). The first sweep's learning rate and EMA decay were chosen on the default model, so a new check on this model opens Phase 4.
+2. FID-M, class accuracy and the nearest-neighbour check read each 14 by 14 image repeated 2 by 2 back to 28 by 28 through a second classifier of the same architecture, trained on digits prepared the same way. The classifier used by the pilot gate stays as it was, for the gate record.
+3. Pooled digits are rounded to the nearest of the 256 grey levels before training. An average of four pixels falls between levels, and the bits per dimension estimate needs data that sits on the 256 levels. The gate model was trained on unrounded pooled data, so the new learning-rate check and every study use the rounded data.
+4. Phase 4 starts with a concurrency measurement for this model and a learning-rate check at 1e-3, 2e-3 and 4e-3 for 6000 steps each, with the choice rule of the first sweep.
+5. Study 3 trains 6000 steps per model with three seeds (nine models). The tie rule becomes: a difference counts only if the gap between the means exceeds the larger seed range (largest minus smallest of the three seeds) of the two arms.
+6. The browser demo shows the 14 by 14 image as blocky pixels with a caption that says so.
+7. Studies 5 and 6 are in the plan and run after the browser demo ships. The U-Net stretch (study 7) is not planned. It needs its own decision after v0.5.0.
+
+### 13.2 Phases
+
+| Phase | Outcome | Release |
+|---|---|---|
+| 4 | Fréchet distance, bits per dimension, nearest-neighbour check, the metric classifier for 14 by 14 images; studies 2 to 4; figures; REPORT | v0.4.0 |
+| 5 | Browser demo with parity tests and Pages deploy | v0.5.0 |
+| 6 | Studies 5 and 6 | v0.6.0 |
+| 7 | Final audit, README with architecture figure and papers table, REPORT summary | v1.0.0 |
+
+### 13.3 Compute budget
+
+Measured in the pilot: 0.70 s per training step for this model (4178 s for 6000 steps), so 1.17 hours per 6000-step model, and 3.7 ms per image per network call at sampling (100,000 forward passes in 370 s). Everything below is an estimate from those two numbers and none of it has been run.
+
+| Item | CPU hours |
+|---|---|
+| Concurrency measurement and the metric classifier | 0.2 |
+| Learning-rate check (three runs) and scoring the winner | 3.6 |
+| Study 2 | 0.1 |
+| Study 3 (nine models 10.5, scoring 1.4, bits per dimension 0.2) | 12.1 |
+| Study 4 (three values of eta, Euler and midpoint, at 10, 20, 50 and 100 calls) | 2.8 |
+| Phase 4 | about 19 |
+| Study 5 (one extra model, five scales on two models) | about 4.3 |
+| Study 6 (one smaller model, five step counts on two models) | about 3.7 |
+| Phases 4 and 6 | about 27 |
+
+Free memory on this machine swings between 0.6 and 1.8 GB and one training job needs about 1.4 GB, so the wall-clock estimate equals the CPU hours until the concurrency measurement shows that more than one job fits. Phase 4 is then about 19 hours of mostly overnight runs.
+
+### 13.4 Study 4
+
+Each model is the seed 0 model of its arm. A difference between two samplers at one call count counts only if it exceeds the study 3 seed range of that arm at 50 calls. DDIM on the noise-prediction model and Euler or midpoint on the flow model also differ in the model, and the report says so. No cell runs the 1000-step ancestral sampler. The claim that DDIM beats ancestral sampling at few steps is tested as DDIM with eta 0 against eta 1 on the same shortened sequence, at 10 and 20 calls.
