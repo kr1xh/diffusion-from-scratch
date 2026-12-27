@@ -350,10 +350,16 @@ def train(cfg: TrainConfig, x_train: np.ndarray, y_train: np.ndarray, run_dir: P
     return TrainResult(model, emas, last_loss, cfg)
 
 
-def load_run(run_dir: Path) -> TrainResult:
-    """The model and EMAs of a run's latest checkpoint, without training."""
+def load_run(run_dir: Path, *, require_complete: bool = False) -> TrainResult:
+    """The model and EMAs of a run's latest checkpoint, without training.
+
+    A run killed part way has a checkpoint too; `require_complete` refuses it, so a half-trained model is never scored as a
+    finished one.
+    """
     path = Path(run_dir) / "ckpt.npz"
     if not path.exists():
         raise FileNotFoundError(f"no checkpoint at {path}")
     run = _restore(path, None)
+    if require_complete and run.step != run.cfg.steps:
+        raise ValueError(f"the run at {path.parent} stopped at step {run.step} of {run.cfg.steps}; finish it before using it")
     return TrainResult(run.model, run.emas, run.last_loss, run.cfg)
