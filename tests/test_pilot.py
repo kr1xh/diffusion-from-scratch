@@ -14,10 +14,11 @@ import torch
 from experiments import concurrency as cc
 from experiments import mnist_classifier as mc
 from experiments import pilot
-from scratchdiff.data import avg_pool_2x, upsample_2x
+from experiments.small import SMALL
+from scratchdiff.data import avg_pool_2x, round_to_levels, upsample_2x
 from scratchdiff.nn import DiT, DiTConfig
 from scratchdiff.schedule import linear_betas, make_schedule
-from scratchdiff.train import load_run
+from scratchdiff.train import load_run, train
 
 TINY = DiTConfig(image_size=8, patch=4, channels=1, d_model=16, n_layer=1, n_head=2, n_classes=3)
 S = make_schedule(linear_betas())
@@ -589,3 +590,193 @@ def test_the_gate_checks_memory_and_the_classifier_file_before_training(tmp_path
         run_gate(tmp_path, classifier_file)
     assert not (tmp_path / "gate_run").exists() and not (tmp_path / "gate.json").exists()
 
+# ---- the small model (Task 4.6) ----
+
+
+def small_args(*extra, cmd="sweep"):
+    return pilot.build_parser().parse_args([cmd, "--small", "--synthetic", "--batch-size", "4", *extra])
+
+
+def test_small_data_is_the_pooled_digits_on_the_256_level_grid():
+    x_train, y_train, x_test, y_test = pilot._data(small_args(), SMALL)
+    assert x_train.shape[1:] == (1, 14, 14) and x_test.shape[1:] == (1, 14, 14)
+    assert np.array_equal(x_train, round_to_levels(x_train))  # the synthetic uniform images of the old path are off the grid
+    assert y_train.dtype == np.int64
+
+
+def test_the_small_sweep_trains_the_small_model_and_runs_one_job_at_1300_mb_free(tmp_path, monkeypatch):
+    monkeypatch.setattr(cc, "free_ram_mb", lambda: 1300.0)
+    argv = ["sweep", "--small", "--synthetic", "--steps", "2", "--lrs", "1e-3", "2e-3", "--emas", "0.9", "--parallel", "2",
+            "--out-dir", str(tmp_path), "--batch-size", "4"]
+    assert pilot.main(argv) == 0  # no cfg given: --small picks the small model
+    saved = json.loads((tmp_path / "sweep.json").read_text())
+    assert saved["jobs"] == 1 and saved["small"] is True
+    assert load_run(tmp_path / "lr_0.001").config.model == SMALL  # the worker trained it, so the 14 by 14 data reached it too
+
+
+def test_the_small_flag_reaches_the_run_worker_command(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(pilot.subprocess, "Popen", lambda cmd, **kw: seen.setdefault("cmd", cmd))
+    pilot._launch(1e-3, 2, (0.9,), tmp_path, SMALL, small_args(), 1)
+    assert "--small" in seen["cmd"]
+    seen.clear()
+    pilot._launch(1e-3, 2, (0.9,), tmp_path, TINY, pilot.build_parser().parse_args(["sweep", "--synthetic"]), 1)
+    assert "--small" not in seen["cmd"]
+
+
+class Clock:
+    def __init__(self, free_values):
+        self.now, self.free_values, self.slept = 0.0, list(free_values), []
+
+    def free(self):
+        return self.free_values.pop(0) if len(self.free_values) > 1 else self.free_values[0]
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.now += s
+
+
+def test_a_run_waits_for_memory_and_starts_when_it_appears():
+    c = Clock([500.0, 500.0, 2000.0])
+    jobs, free = pilot.wait_for_memory(1, 700.0, 1800.0, poll=60.0, free_fn=c.free, sleep=c.sleep, clock=lambda: c.now)
+    assert (jobs, free) == (1, 2000.0) and c.slept == [60.0, 60.0]
+
+
+def test_a_run_fails_with_the_message_when_memory_never_appears():
+    c = Clock([500.0])
+    with pytest.raises(RuntimeError, match="memory"):
+        pilot.wait_for_memory(1, 700.0, 180.0, poll=60.0, free_fn=c.free, sleep=c.sleep, clock=lambda: c.now)
+    assert c.now == 180.0  # it waited the whole 3 minutes, not forever
+
+
+def test_with_no_wait_a_run_checks_once_and_does_not_sleep():
+    c = Clock([500.0])
+    with pytest.raises(RuntimeError, match="memory"):
+        pilot.wait_for_memory(1, 700.0, 0.0, free_fn=c.free, sleep=c.sleep, clock=lambda: c.now)
+    assert c.slept == []
+
+
+def test_the_small_gate_uses_the_small_model_data_and_classifier(tmp_path, classifier_file, monkeypatch):
+    seen = []
+    real = mc.class_accuracy
+    monkeypatch.setattr(mc, "class_accuracy", lambda net, x, y, **kw: seen.append(np.asarray(x).shape[1:]) or real(net, x, y, **kw))
+    argv = ["gate", "--small", "--lr", "1e-3", "--ema", "0.9", "--steps", "2", "--n", "20", "--sample-steps", "2",
+            "--classifier", str(classifier_file), "--out-dir", str(tmp_path), "--synthetic", "--batch-size", "4"]
+    assert pilot.main(argv) == 0
+    g = json.loads((tmp_path / "gate.json").read_text())
+    assert (g["image_size"], g["patch"], g["d_model"], g["n_layer"], g["small"]) == (14, 2, 96, 4, True)
+    assert set(seen) == {(1, 28, 28)}  # the classifier sees the pooled digits repeated 2 by 2, test digits and samples alike
+
+
+def test_the_small_gate_looks_for_the_small_classifier_by_default(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    argv = ["gate", "--small", "--lr", "1e-3", "--ema", "0.9", "--steps", "2", "--synthetic", "--out-dir", str(tmp_path)]
+    with pytest.raises(FileNotFoundError, match="classifier_small.pt"):
+        pilot.main(argv)
+
+
+@pytest.mark.parametrize("flag, value", [("--d-model", "32"), ("--n-layer", "2")])
+def test_the_small_gate_refuses_the_old_size_flags(tmp_path, classifier_file, flag, value):
+    with pytest.raises(ValueError, match="--small"):
+        run_gate(tmp_path, classifier_file, "--small", flag, value)
+    with pytest.raises(ValueError, match="--small"):
+        run_gate(tmp_path, classifier_file, "--small", "--pool-2x")
+
+
+def scored_run(tmp_path, classifier_file):
+    """A finished gate run to score again, and the arguments to score it."""
+    assert run_gate(tmp_path / "first", classifier_file) == 0
+    run = tmp_path / "first" / "gate_run"
+    base = ["gate", "--run", str(run), "--ema", "0.9", "--n", "20", "--sample-steps", "2", "--classifier", str(classifier_file),
+            "--synthetic", "--batch-size", "4"]
+    return run, base
+
+
+def test_gate_with_a_run_dir_skips_training(tmp_path, classifier_file, monkeypatch):
+    run, base = scored_run(tmp_path, classifier_file)
+
+    def refuse(*a, **k):
+        raise AssertionError("training must not run when --run is given")
+
+    monkeypatch.setattr(pilot, "train", refuse)
+    assert pilot.main([*base, "--out-dir", str(tmp_path / "again")], cfg=GATE_CFG) == 0
+    g = json.loads((tmp_path / "again" / "gate.json").read_text())
+    assert g["lr"] == 1e-3 and g["steps"] == 6 and g["ema_decay"] == 0.9 and g["run_dir"] == str(run)  # taken from the run's own config
+    assert g["n"] == 20 and g["train_seconds"] is None
+    assert not (tmp_path / "again" / "gate_run").exists()
+
+
+def test_gate_with_a_run_dir_does_not_ask_for_a_rate(tmp_path, classifier_file):
+    run, base = scored_run(tmp_path, classifier_file)
+    assert "--lr" not in base
+    assert pilot.main([*base, "--out-dir", str(tmp_path / "again")], cfg=GATE_CFG) == 0
+
+
+def test_gate_with_a_run_dir_refuses_an_ema_the_run_does_not_have(tmp_path, classifier_file):
+    run, base = scored_run(tmp_path, classifier_file)
+    base[base.index("--ema") + 1] = "0.5"
+    with pytest.raises(ValueError, match="0.5"):
+        pilot.main([*base, "--out-dir", str(tmp_path / "again")], cfg=GATE_CFG)
+    assert not (tmp_path / "again" / "gate.json").exists()
+
+
+def test_gate_with_a_run_dir_refuses_to_overwrite_a_gate_json(tmp_path, classifier_file):
+    run, base = scored_run(tmp_path, classifier_file)
+    keep = (tmp_path / "first" / "gate.json").read_bytes()
+    with pytest.raises(FileExistsError, match="gate.json"):
+        pilot.main([*base, "--out-dir", str(tmp_path / "first")], cfg=GATE_CFG)
+    assert (tmp_path / "first" / "gate.json").read_bytes() == keep
+
+
+def test_gate_with_a_run_dir_needs_an_out_dir(tmp_path, classifier_file):
+    run, base = scored_run(tmp_path, classifier_file)
+    with pytest.raises(ValueError, match="out-dir"):
+        pilot.main(base, cfg=GATE_CFG)
+
+
+def test_gate_with_a_run_dir_refuses_a_run_that_stopped_part_way(tmp_path, classifier_file):
+    rng = np.random.default_rng(0)
+    x = rng.uniform(-1, 1, (16, 1, 28, 28)).astype(np.float32)
+    y = rng.integers(0, 10, 16)
+    cfg = replace(pilot._train_config(1e-3, 6, (0.9,), GATE_CFG, 4), ckpt_every=2)
+
+    def kill(i, loss):
+        if i == 2:  # step 2 ends at 3 done, so the checkpoint written after 2 steps is the last one
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        train(cfg, x, y, tmp_path / "run", on_step=kill)
+    argv = ["gate", "--run", str(tmp_path / "run"), "--ema", "0.9", "--out-dir", str(tmp_path / "out"), "--n", "10",
+            "--classifier", str(classifier_file), "--synthetic"]
+    with pytest.raises(ValueError, match="step 2 of 6"):
+        pilot.main(argv, cfg=GATE_CFG)
+    assert not (tmp_path / "out" / "gate.json").exists()
+
+
+def test_the_gate_without_a_run_dir_still_needs_a_rate(tmp_path, classifier_file):
+    argv = ["gate", "--ema", "0.9", "--steps", "2", "--classifier", str(classifier_file), "--out-dir", str(tmp_path), "--synthetic"]
+    with pytest.raises(ValueError, match="--lr"):
+        pilot.main(argv, cfg=GATE_CFG)
+
+@pytest.mark.parametrize("flag, value", [("--d-model", "32"), ("--n-layer", "2")])
+def test_gate_with_a_run_dir_refuses_size_flags(tmp_path, classifier_file, flag, value):
+    run, base = scored_run(tmp_path, classifier_file)
+    with pytest.raises(ValueError, match="--run"):
+        pilot.main([*base, "--out-dir", str(tmp_path / "again"), flag, value], cfg=GATE_CFG)
+
+
+def test_gate_with_a_run_dir_and_pooling_keeps_the_runs_own_image_size(tmp_path, classifier_file):
+    assert run_gate(tmp_path / "pooled", classifier_file, "--pool-2x") == 0
+    argv = ["gate", "--run", str(tmp_path / "pooled" / "gate_run"), "--ema", "0.9", "--n", "20", "--sample-steps", "2",
+            "--classifier", str(classifier_file), "--synthetic", "--pool-2x", "--out-dir", str(tmp_path / "again")]
+    assert pilot.main(argv, cfg=GATE_CFG) == 0
+    g = json.loads((tmp_path / "again" / "gate.json").read_text())
+    assert (g["image_size"], g["patch"], g["pooled"]) == (14, 2, True)  # the run was trained at 14 by 14, so it is not halved again
+
+@pytest.mark.parametrize("extra, what", [(("--steps", "10"), "steps"), (("--batch-size", "8"), "batch"), (("--emas", "0.5", "0.99"), "EMA")])
+def test_a_finished_run_made_with_other_settings_is_refused_not_reused(tmp_path, extra, what):
+    run_sweep(tmp_path)
+    keep = (tmp_path / "lr_0.001" / "result.json").read_bytes()
+    with pytest.raises(ValueError, match=what):
+        run_sweep(tmp_path, *extra)
+    assert (tmp_path / "lr_0.001" / "result.json").read_bytes() == keep
