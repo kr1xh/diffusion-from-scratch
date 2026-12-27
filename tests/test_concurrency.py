@@ -140,6 +140,72 @@ def test_the_command_writes_a_table_and_the_json(tmp_path, capsys):
     assert "best" in capsys.readouterr().out.lower()
 
 
+def test_counts_that_do_not_fit_are_skipped():
+    assert cc.plan_counts([1, 2, 3], free_mb=2000, job_mb=1400) == ([1], [2, 3])
+    assert cc.plan_counts([1, 2, 3], free_mb=2000, job_mb=700) == ([1, 2], [3])
+    assert cc.plan_counts([1, 2], free_mb=300, job_mb=100) == ([], [1, 2])  # 300 - 100 leaves 200, under the 500 floor
+
+
+def _fake_run(jobs):
+    return {"jobs": jobs, "threads": 4, "seconds_per_step_each": [1.0] * jobs, "steps_per_second_total": float(jobs),
+            "min_free_ram_mb": 900.0, "peak_rss_mb_each": [400.0] * jobs}
+
+
+def test_small_flag_runs_the_small_model_and_names_the_skipped_counts(tmp_path, monkeypatch, capsys):
+    seen = []
+
+    def fake_measure(jobs, steps, cfg, threads=None, *, synthetic=False, small=False):
+        seen.append((jobs, cfg.image_size, cfg.d_model, small))
+        return _fake_run(jobs)
+
+    monkeypatch.setattr(cc, "measure", fake_measure)
+    monkeypatch.setattr(cc, "free_ram_mb", lambda: 2000.0)
+    out = tmp_path / "c.json"
+    assert cc.main(["--small", "--jobs", "1", "2", "3", "--out", str(out)]) == 0
+    assert seen == [(1, 14, 96, True), (2, 14, 96, True)]
+    saved = json.loads(out.read_text())
+    assert saved["skipped"] == [3] and saved["job_mb_assumed"] == cc.SMALL_JOB_MB and saved["best"] == 2
+    assert "skipped" in capsys.readouterr().out
+
+
+def test_the_command_fails_and_says_so_when_not_even_one_job_fits(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cc, "measure", lambda *a, **k: pytest.fail("nothing should run"))
+    monkeypatch.setattr(cc, "free_ram_mb", lambda: 600.0)
+    out = tmp_path / "c.json"
+    assert cc.main(["--small", "--jobs", "1", "2", "--out", str(out)]) == 1
+    saved = json.loads(out.read_text())
+    assert saved["runs"] == [] and saved["skipped"] == [1, 2] and saved["best"] is None
+    assert "no job count fits" in capsys.readouterr().out
+
+
+def test_the_small_worker_trains_on_the_pooled_digits(monkeypatch, capsys):
+    import numpy as np
+    from experiments.small import SMALL
+    seen = {}
+
+    def fake_load_small(root, *, synthetic=False):
+        x = np.zeros((10, 1, 14, 14), np.float32)
+        return x, np.zeros(10, np.int64), x, np.zeros(10, np.int64)
+
+    def fake_train(tc, x, y, run_dir, on_step):
+        seen["shape"] = x.shape
+        for i in range(tc.steps):
+            on_step(i, 0.0)
+
+    monkeypatch.setattr(cc, "load_small", fake_load_small)
+    monkeypatch.setattr(cc, "train", fake_train)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("GO\n"))
+    cc._worker(2, SMALL, synthetic=False, small=True)
+    assert seen["shape"] == (10, 1, 14, 14)
+    assert json.loads(capsys.readouterr().out.splitlines()[1].removeprefix("RESULT "))["peak_rss_mb"] > 0
+
+
+def test_a_real_small_job_reports_its_peak_memory():
+    from experiments.small import SMALL
+    r = cc.measure(1, 2, SMALL, synthetic=True, small=True)
+    assert len(r["peak_rss_mb_each"]) == 1 and r["peak_rss_mb_each"][0] > 0
+
+
 def test_the_command_says_so_when_no_run_leaves_enough_ram(tmp_path, monkeypatch, capsys):
     low = {"jobs": 1, "threads": 4, "seconds_per_step_each": [1.0], "steps_per_second_total": 1.0, "min_free_ram_mb": 100.0}
     monkeypatch.setattr(cc, "measure", lambda *a, **k: low)

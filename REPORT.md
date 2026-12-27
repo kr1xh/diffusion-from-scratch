@@ -101,6 +101,26 @@ Free RAM before the run was 2639 MB for run 1 and 4321 MB for run 2.
 - Only splits that use the 4 cores were tried. Two jobs with four threads each, or four jobs, were not measured.
 - The timed windows overlap because the jobs start together, but nothing forces them to end together, so a job that finishes first leaves the rest slightly more room at the end.
 
+### The small model
+
+The Phase 4 studies train the 96 wide, 4 block model on 14 by 14 images, so I measured that model on its own. The command now takes `--small`, and it only starts the job counts that fit in the free memory at that moment.
+
+```
+python -m experiments.concurrency --small --jobs 1 2 3 --steps 40
+```
+
+**Setup.** One job trains the small model on the rounded 14 by 14 MNIST digits for 2 warm-up steps and 40 timed steps with 4 threads. I ran it with `--jobs 1` only, twice, because with the 700 MB per job the command assumes, 2 and 3 jobs would have been skipped for lack of memory. Free memory before the two runs was 1050 MB and 1232 MB, with other programs open. A first attempt at 909 MB free was refused by the memory check (1 job plus the 500 MB floor needs 1200 MB at 700 MB per job), and the first run here used `--job-mb 400` to get past the check and read the real peak.
+
+| Jobs | Threads | Seconds per step, run 1 | Seconds per step, run 2 | Peak memory of the job | Lowest free RAM, run 1 | Lowest free RAM, run 2 |
+|---|---|---|---|---|---|---|
+| 1 | 4 | 1.00 | 0.88 | 665 MB | 762 MB | 702 MB |
+
+**Answer.** One small job peaks at 665 MB, about half of the 1345 MB of a default-size job. Two jobs would need 1330 MB at the measured peak plus the 500 MB floor, 1830 MB free, and the command asks for 1900 MB (700 MB per job). Free memory here stayed between 900 and 1300 MB. Counts 2 and 3 were therefore not measured, and the parallel count for the learning-rate check and study 3 is 1. Each run still checks the free memory when it starts, and with 1900 MB free or more two jobs can run. The throughput gain from parallel jobs on the small model is unmeasured.
+
+**Limits.**
+- Two runs of 40 steps each, one job each. The step times of 1.00 and 0.88 seconds are above the 0.70 seconds per step averaged over the 6000-step gate run. I did not find out why: other programs were open, the timed window is short and only 2 warm-up steps came before it, and any of these may add to the step time. I plan the 6000-step models at 0.7 to 1.0 seconds per step, which is 1.2 to 1.7 hours each. At 1.0 the nine models of study 3 take about 15 hours of training, not the 10.5 hours of the plan.
+- The 700 MB figure used to pick job counts is the measured peak of 665 MB plus a little spare.
+
 ---
 
 ## Pilot: which learning rate and EMA decay to train with

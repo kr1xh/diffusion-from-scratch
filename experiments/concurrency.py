@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+from experiments.small import SMALL, load_small
 from scratchdiff.data import load_mnist, to_unit_range
 from scratchdiff.nn import DiTConfig
 from scratchdiff.train import TrainConfig, train
@@ -29,6 +30,8 @@ WORKER = ["-m", "experiments.concurrency", "--worker"]
 CORES = 4
 MIN_FREE_MB = 500
 WARMUP = 2
+DEFAULT_JOB_MB = 1400.0  # peak of one default-size worker on real MNIST, with a little spare
+SMALL_JOB_MB = 700.0  # peak of one small-model worker on real MNIST (665 MB measured), with a little spare
 
 
 def default_threads(jobs: int) -> int:
@@ -49,12 +52,37 @@ def free_ram_mb() -> float:
     return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**20
 
 
-def _worker(steps: int, cfg: DiTConfig, synthetic: bool) -> None:
+def peak_rss_mb() -> float:
+    """The most physical memory this process has held, in MB."""
+    if sys.platform == "win32":
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", ctypes.c_ulong), ("faults", ctypes.c_ulong), ("peak_ws", ctypes.c_size_t)] + [
+                (f"f{i}", ctypes.c_size_t) for i in range(7)]
+        c = Counters(cb=ctypes.sizeof(Counters))
+        kernel32, psapi = ctypes.windll.kernel32, ctypes.windll.psapi
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(Counters), ctypes.c_ulong]
+        if not psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(c), c.cb):
+            raise OSError("GetProcessMemoryInfo failed")
+        return c.peak_ws / 2**20
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024  # kilobytes on Linux
+
+
+def plan_counts(counts: list[int], free_mb: float, job_mb: float, floor_mb: float = MIN_FREE_MB) -> tuple[list[int], list[int]]:
+    """Split the job counts into those that fit in `free_mb` (leaving `floor_mb` free) and those that do not."""
+    run = [j for j in counts if free_mb - j * job_mb >= floor_mb]
+    return run, [j for j in counts if j not in run]
+
+
+def _worker(steps: int, cfg: DiTConfig, synthetic: bool, small: bool = False) -> None:
     """One job: load data, say READY, wait for GO, time `steps` steps after the warm-up, print one RESULT line."""
     if synthetic:
         rng = np.random.default_rng(0)
         x = rng.uniform(-1, 1, (256, cfg.channels, cfg.image_size, cfg.image_size)).astype(np.float32)
         y = rng.integers(0, cfg.n_classes, 256)
+    elif small:
+        x, y = load_small(Path("data"))[:2]
     else:
         m = load_mnist(Path("data"))
         x, y = to_unit_range(m.x_train), m.y_train.astype(np.int64)
@@ -66,15 +94,18 @@ def _worker(steps: int, cfg: DiTConfig, synthetic: bool) -> None:
     with tempfile.TemporaryDirectory() as run_dir:
         train(tc, x, y, Path(run_dir), on_step=lambda i, loss: stamps.append(time.perf_counter()))
     per_step = (stamps[WARMUP + steps - 1] - stamps[WARMUP - 1]) / steps
-    print("RESULT " + json.dumps({"seconds_per_step": per_step, "threads": os.environ.get("OPENBLAS_NUM_THREADS")}), flush=True)
+    print("RESULT " + json.dumps({"seconds_per_step": per_step, "threads": os.environ.get("OPENBLAS_NUM_THREADS"),
+                                  "peak_rss_mb": peak_rss_mb()}), flush=True)
 
 
-def measure(jobs: int, steps: int, cfg: DiTConfig, threads: int | None = None, *, synthetic: bool = False) -> dict:
+def measure(jobs: int, steps: int, cfg: DiTConfig, threads: int | None = None, *, synthetic: bool = False,
+            small: bool = False) -> dict:
     if jobs < 1 or steps < 2:
         raise ValueError(f"need at least 1 job and 2 steps, got {jobs} jobs and {steps} steps")
     threads = threads or default_threads(jobs)
     env = {**os.environ, "OPENBLAS_NUM_THREADS": str(threads), "OMP_NUM_THREADS": str(threads)}
-    cmd = [sys.executable, *WORKER, "--steps", str(steps), "--cfg", json.dumps(asdict(cfg))] + (["--synthetic"] if synthetic else [])
+    cmd = [sys.executable, *WORKER, "--steps", str(steps), "--cfg", json.dumps(asdict(cfg))] + (["--synthetic"] if synthetic else []) + (
+        ["--small"] if small else [])
     low, stop = [free_ram_mb()], threading.Event()
 
     def sample():
@@ -107,7 +138,8 @@ def measure(jobs: int, steps: int, cfg: DiTConfig, threads: int | None = None, *
     low.append(free_ram_mb())
     each = [r["seconds_per_step"] for r in results]
     return {"jobs": jobs, "threads": threads, "threads_seen": [r["threads"] for r in results], "steps": steps,
-            "seconds_per_step_each": each, "steps_per_second_total": sum(1 / s for s in each), "min_free_ram_mb": min(low)}
+            "seconds_per_step_each": each, "steps_per_second_total": sum(1 / s for s in each), "min_free_ram_mb": min(low),
+            "peak_rss_mb_each": [r["peak_rss_mb"] for r in results if "peak_rss_mb" in r]}
 
 
 def _wait_for(p: subprocess.Popen, prefix: str) -> str | None:
@@ -134,22 +166,33 @@ def main(argv=None, *, cfg: DiTConfig | None = None) -> int:
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--out", type=Path, default=Path("results/concurrency.json"))
     ap.add_argument("--synthetic", action="store_true", help="random images instead of MNIST (for tests)")
+    ap.add_argument("--small", action="store_true", help="measure the 96 wide, 4 block model on rounded 14 by 14 digits")
+    ap.add_argument("--job-mb", type=float, help="memory one worker is assumed to need when choosing which counts to try "
+                    f"(default {DEFAULT_JOB_MB:.0f}, or {SMALL_JOB_MB:.0f} with --small)")
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--cfg", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.worker:
-        _worker(args.steps, DiTConfig(**json.loads(args.cfg)), args.synthetic)
+        _worker(args.steps, DiTConfig(**json.loads(args.cfg)), args.synthetic, args.small)
         return 0
-    cfg = cfg or DiTConfig()
+    cfg = SMALL if args.small else cfg or DiTConfig()
+    job_mb = args.job_mb or (SMALL_JOB_MB if args.small else DEFAULT_JOB_MB)
     before = free_ram_mb()
-    runs = [measure(j, args.steps, cfg, synthetic=args.synthetic) for j in args.jobs]
+    to_run, skipped = (list(args.jobs), []) if args.synthetic else plan_counts(args.jobs, before, job_mb)
+    runs = [measure(j, args.steps, cfg, synthetic=args.synthetic, small=args.small) for j in to_run]
     best = best_jobs(runs)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps({"free_ram_mb_before": before, "runs": runs, "best": best, "min_free_mb": MIN_FREE_MB}), encoding="utf-8")
+    args.out.write_text(json.dumps({"free_ram_mb_before": before, "runs": runs, "best": best, "min_free_mb": MIN_FREE_MB,
+                                    "skipped": skipped, "job_mb_assumed": job_mb}), encoding="utf-8")
     print(f"free RAM before: {before:.0f} MB\njobs threads  s/step each            steps/s total  min free MB")
     for r in runs:
         each = " ".join(f"{s:5.2f}" for s in r["seconds_per_step_each"])
         print(f"{r['jobs']:>4} {r['threads']:>7}  {each:<22} {r['steps_per_second_total']:>13.3f}  {r['min_free_ram_mb']:>11.0f}")
+    if skipped:
+        print(f"skipped {skipped}: at {job_mb:.0f} MB per job they do not fit in {before:.0f} MB free with {MIN_FREE_MB} MB left over")
+    if not runs:
+        print("no job count fits in the free memory, close other programs or free memory and run again")
+        return 1
     print(f"best jobs: {best}" if best else f"best jobs: none, every run left under {MIN_FREE_MB} MB free")
     return 0
 
