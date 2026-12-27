@@ -983,3 +983,14 @@ def test_the_ema_follows_the_weights(tmp_path):
     weights = result.model.state_dict()
     assert any(not np.array_equal(ema.shadow[k], weights[k]) for k in weights)  # lags behind
     assert all(np.isfinite(v).all() for v in ema.shadow.values())
+
+def test_load_run_can_require_a_finished_run(tmp_path):
+    x, y = problem()
+    run = tmp_path / "run"
+    with pytest.raises(KillRun):
+        train(TINY, x, y, run, on_step=kill_at(6))  # the last checkpoint is at step 5 of 10
+    assert load_run(run).config.steps == 10  # by default it returns whatever checkpoint is there
+    with pytest.raises(ValueError, match="step 5 of 10"):
+        load_run(run, require_complete=True)
+    train(TINY, x, y, run)
+    assert load_run(run, require_complete=True).model is not None
