@@ -16,7 +16,7 @@ from scratchdiff.evaluate import (
 from scratchdiff.nn import DiT, DiTConfig
 from scratchdiff.predict import model_fn_from
 from scratchdiff.process import eps_from_x0
-from scratchdiff.schedule import linear_betas, make_schedule
+from scratchdiff.schedule import cosine_betas, linear_betas, make_schedule
 
 
 def random_psd(rng, d, rank=None):
@@ -155,6 +155,8 @@ def oracle(s, x0, offset=0.0):
 
 
 REAL = make_schedule(linear_betas())
+COSINE = make_schedule(cosine_betas())
+BOTH = pytest.mark.parametrize("s", [REAL, COSINE], ids=["linear", "cosine"])
 
 
 @settings(max_examples=80, deadline=None)
@@ -197,24 +199,26 @@ def test_kl_matches_a_numerical_integral():
     assert gaussian_kl(m1, lv1, m2, lv2) == pytest.approx(integral, abs=1e-8)
 
 
-def test_an_oracle_noise_estimate_makes_every_intermediate_term_zero():
+@BOTH
+def test_an_oracle_noise_estimate_makes_every_intermediate_term_zero(s):
     rng = np.random.default_rng(0)
     x0 = grid_images(rng, 8)
-    _, _, kl = vlb_terms(oracle(REAL, x0), REAL, x0, np.arange(8) % 10, rng)
+    _, _, kl = vlb_terms(oracle(s, x0), s, x0, np.arange(8) % 10, rng)
     assert kl.shape == (8, 20) and np.abs(kl).max() < 1e-9
 
 
-def test_the_oracle_scores_the_hand_value():
+@BOTH
+def test_the_oracle_scores_the_hand_value(s):
     # prior term in closed form plus the decoder with the borrowed variance, on levels away from the two open ends
     rng = np.random.default_rng(1)
     x0 = rng.integers(10, 246, (6, 1, 4, 4)) / 127.5 - 1.0
-    ab = REAL.alpha_bar[-1]
+    ab = s.alpha_bar[-1]
     prior = 0.5 * (-math.log(1 - ab) + (1 - ab) + ab * x0**2 - 1).sum(axis=(1, 2, 3))
-    sigma = math.exp(0.5 * REAL.posterior_log_variance[0])
-    assert math.exp(REAL.posterior_log_variance[0]) == pytest.approx(REAL.posterior_variance[1], rel=1e-12)  # entry 0 borrows entry 1
+    sigma = math.exp(0.5 * s.posterior_log_variance[0])
+    assert math.exp(s.posterior_log_variance[0]) == pytest.approx(s.posterior_variance[1], rel=1e-12)  # entry 0 borrows entry 1
     decoder = -math.log(math.erf(1 / 255 / (sigma * math.sqrt(2)))) * 16
     expected = (prior.mean() + decoder) / (16 * math.log(2))
-    assert bits_per_dim(oracle(REAL, x0), REAL, x0, np.zeros(6, dtype=int), rng) == pytest.approx(expected, abs=1e-6)
+    assert bits_per_dim(oracle(s, x0), s, x0, np.zeros(6, dtype=int), rng) == pytest.approx(expected, abs=1e-6)
 
 
 def test_the_prior_term_is_the_kl_of_the_last_noisy_image_from_standard_normal():
@@ -264,10 +268,11 @@ def test_a_worse_model_scores_more_bits():
     assert good < worse < worst
 
 
-def test_the_t_zero_term_is_finite_with_the_real_schedule():
+@BOTH
+def test_the_t_zero_term_is_finite_with_the_real_schedules(s):
     rng = np.random.default_rng(7)
     x0 = grid_images(rng, 6)
-    prior, decoder, kl = vlb_terms(lambda x_t, t, y: np.zeros_like(x_t), REAL, x0, np.zeros(6, dtype=int), rng)
+    prior, decoder, kl = vlb_terms(lambda x_t, t, y: np.zeros_like(x_t), s, x0, np.zeros(6, dtype=int), rng)
     assert np.all(np.isfinite(prior)) and np.all(np.isfinite(decoder)) and np.all(np.isfinite(kl))
     assert np.all(decoder > 0)
 
