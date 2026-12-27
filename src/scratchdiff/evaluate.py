@@ -142,3 +142,49 @@ def bits_per_dim(model_fn, s: Schedule, x0, y, rng, t_per_image: int = 20) -> fl
     prior, decoder, kl = vlb_terms(model_fn, s, x0, y, rng, t_per_image)
     dims = np.asarray(x0)[0].size
     return float(np.mean(prior + decoder + (s.T - 1) / t_per_image * kl.sum(axis=1)) / (dims * LN2))
+
+# ---- nearest-neighbour distance ----
+
+
+def _as_rows(a, name: str) -> np.ndarray:
+    a = np.asarray(a, dtype=np.float64)
+    if a.ndim < 2 or len(a) == 0:
+        raise ValueError(f"{name} must be a non-empty batch of images or vectors (N, ...), got shape {a.shape}")
+    if not np.all(np.isfinite(a)):
+        raise ValueError(f"{name} must be finite")
+    return a.reshape(len(a), -1)
+
+
+def nearest_distance(queries, reference, chunk: int = 256) -> np.ndarray:
+    """Euclidean distance from each flattened query to its nearest reference row, as a float64 vector (len(queries),).
+
+    Queries go through in blocks of `chunk` rows, so memory holds one (chunk, len(reference)) matrix at a time. The
+    nearest row is found with a squared-norm shortcut and its distance is then recomputed from the difference, so a
+    query that is a row of the reference gets exactly 0.
+    """
+    if isinstance(chunk, bool) or not isinstance(chunk, (int, np.integer)) or chunk < 1:
+        raise ValueError(f"chunk must be an integer of at least 1, got {chunk!r}")
+    q, r = _as_rows(queries, "queries"), _as_rows(reference, "reference")
+    if q.shape[1] != r.shape[1]:
+        raise ValueError(f"queries and reference must have the same width, got {q.shape[1]} and {r.shape[1]}")
+    r_sq = np.einsum("ij,ij->i", r, r)
+    out = np.empty(len(q))
+    for i in range(0, len(q), chunk):
+        block = q[i:i + chunk]
+        nearest = (r_sq - 2.0 * (block @ r.T)).argmin(axis=1)  # the query's own squared norm is the same for every row
+        out[i:i + chunk] = np.linalg.norm(block - r[nearest], axis=1)
+    return out
+
+
+def nn_report(samples, train, test) -> dict[str, float]:
+    """How close samples sit to the training set against how close real test images do.
+
+    `share_below_test_p1` is the share of samples nearer to the training set than the first percentile of the test
+    images' own nearest distances. About 0.01 means samples are as far from training images as new real ones are.
+    """
+    d_samples, d_test = nearest_distance(samples, train), nearest_distance(test, train)
+    return {
+        "median_samples": float(np.median(d_samples)),
+        "median_test": float(np.median(d_test)),
+        "share_below_test_p1": float(np.mean(d_samples < np.percentile(d_test, 1))),
+    }
