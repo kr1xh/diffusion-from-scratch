@@ -116,6 +116,23 @@ def upsample_2x(x: np.ndarray) -> np.ndarray:
     return np.repeat(np.repeat(_batch_of_images(x), 2, axis=2), 2, axis=3)
 
 
+def round_to_levels(x: np.ndarray) -> np.ndarray:
+    """float32 values in [-1, 1] moved to the nearest of the 256 grey levels, the grid `to_unit_range` produces."""
+    x = np.asarray(x, dtype=np.float32)
+    if not np.isfinite(x).all() or x.size and (x.min() < -1 - 1e-6 or x.max() > 1 + 1e-6):
+        raise ValueError("expected finite values in [-1, 1]")
+    k = np.clip(np.rint((x + np.float32(1.0)) * np.float32(127.5)), 0, 255).astype(np.float32)
+    return k / np.float32(127.5) - np.float32(1.0)
+
+
+def to_small(x: np.ndarray) -> np.ndarray:
+    """uint8 (N, H, W) to float32 (N, 1, H/2, W/2): 2 by 2 average pooled, then rounded onto the 256 levels.
+
+    A block mean that lands exactly on a half level goes whichever way float32 rounding sends it, so do not compare
+    with an integer (sum + 2) // 4."""
+    return round_to_levels(avg_pool_2x(to_unit_range(x)))
+
+
 def _bad_mirror(m) -> bool:
     if not isinstance(m, str):
         return True
