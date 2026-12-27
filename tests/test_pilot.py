@@ -780,3 +780,13 @@ def test_a_finished_run_made_with_other_settings_is_refused_not_reused(tmp_path,
     with pytest.raises(ValueError, match=what):
         run_sweep(tmp_path, *extra)
     assert (tmp_path / "lr_0.001" / "result.json").read_bytes() == keep
+
+def test_the_plot_command_takes_a_title_for_the_figure(tmp_path):
+    d = tmp_path / "lr_0.001"
+    d.mkdir()
+    rows = [{"step": i * 10, "loss": 0.5 / (1 + i), "lr": 1e-3, "grad_norm": 1.0, "seconds": i} for i in range(20)]
+    (d / "log.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    (d / "result.json").write_text(json.dumps({"lr": 1e-3, "steps": 200}))
+    assert pilot.plot(tmp_path, tmp_path / "a.png").axes[0].get_title("left") == "Training loss in the pilot runs"
+    assert pilot.plot(tmp_path, tmp_path / "b.png", title="Small-model runs").axes[0].get_title("left") == "Small-model runs"
+    assert pilot.main(["plot", "--out-dir", str(tmp_path), "--out", str(tmp_path / "c.png"), "--title", "From the command line"]) == 0
