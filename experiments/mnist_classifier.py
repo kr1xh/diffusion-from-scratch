@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from experiments.small import load_small, to_classifier_input
 from scratchdiff.data import load_mnist, to_unit_range
 
 FLOOR = 0.98  # the classifier must reach this on the MNIST test set before its verdicts count
@@ -109,20 +110,27 @@ def main(argv=None, *, data=None) -> int:
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--small", action="store_true",
+                    help="train on the rounded 14 by 14 digits repeated 2 by 2 back to 28 by 28 (files classifier_small.*)")
     args = ap.parse_args(argv)
-    if data is None:
+    if data is None and args.small:
+        xs, y_train, xt, y_test = load_small(args.data_root)
+        data = (to_classifier_input(xs), y_train, to_classifier_input(xt), y_test)
+    elif data is None:
         m = load_mnist(args.data_root)
         data = (to_unit_range(m.x_train), m.y_train, to_unit_range(m.x_test), m.y_test)
     x_train, y_train, x_test, y_test = data
+    stem = "classifier_small" if args.small else "classifier"
     t0 = time.perf_counter()
     net = train_classifier(x_train, y_train, seed=args.seed, epochs=args.epochs, batch=args.batch)
     seconds = time.perf_counter() - t0
     acc = test_accuracy(net, x_test, y_test)
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    save(net, args.out_dir / "classifier.pt")
+    save(net, args.out_dir / f"{stem}.pt")
     record = {"test_accuracy": acc, "floor": FLOOR, "epochs": args.epochs, "batch": args.batch, "seed": args.seed,
-              "train_images": len(x_train), "test_images": len(x_test), "seconds": seconds, "torch": torch.__version__}
-    (args.out_dir / "classifier.json").write_text(json.dumps(record), encoding="utf-8")
+              "train_images": len(x_train), "test_images": len(x_test), "seconds": seconds, "torch": torch.__version__,
+              "small": args.small}
+    (args.out_dir / f"{stem}.json").write_text(json.dumps(record), encoding="utf-8")
     ok = acc >= FLOOR
     print(f"test accuracy {acc:.4f} after {args.epochs} epochs in {seconds:.0f} s (floor {FLOOR}) -> {'ok' if ok else 'BELOW FLOOR'}")
     return 0 if ok else 1

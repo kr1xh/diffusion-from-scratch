@@ -152,3 +152,45 @@ def test_cli_exits_zero_at_the_floor_and_writes_both_files(tmp_path, monkeypatch
     assert clf.main(["--out-dir", str(tmp_path), "--epochs", "1"], data=(x, y, x, y)) == 0
     assert (tmp_path / "classifier.pt").exists()
     clf.load(tmp_path / "classifier.pt")
+
+def _small_data(n=16):
+    rng = np.random.default_rng(0)
+    return (rng.uniform(-1, 1, (n, 1, 14, 14)).astype(np.float32), rng.integers(0, 10, n).astype(np.int64),
+            rng.uniform(-1, 1, (n // 2, 1, 14, 14)).astype(np.float32), rng.integers(0, 10, n // 2).astype(np.int64))
+
+
+def test_small_flag_trains_and_scores_on_blocky_28_by_28_digits(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_train(x, y, **k):
+        seen["train"] = x
+        return clf.Net()
+
+    def fake_accuracy(net, x, y, **k):
+        seen["test"] = x
+        return 0.99
+
+    monkeypatch.setattr(clf, "load_small", lambda root: _small_data())
+    monkeypatch.setattr(clf, "train_classifier", fake_train)
+    monkeypatch.setattr(clf, "test_accuracy", fake_accuracy)
+    assert clf.main(["--small", "--out-dir", str(tmp_path)]) == 0
+    for x in seen.values():
+        assert x.shape[1:] == (1, 28, 28)
+        blocks = x.reshape(len(x), 1, 14, 2, 14, 2)
+        assert (blocks == blocks[:, :, :, :1, :, :1]).all()
+
+
+def test_small_cli_writes_its_own_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(clf, "load_small", lambda root: _small_data())
+    monkeypatch.setattr(clf, "test_accuracy", lambda *a, **k: 0.99)
+    assert clf.main(["--small", "--out-dir", str(tmp_path), "--epochs", "1"]) == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["classifier_small.json", "classifier_small.pt"]
+    assert json.loads((tmp_path / "classifier_small.json").read_text())["small"] is True
+    clf.load(tmp_path / "classifier_small.pt")
+
+
+def test_small_cli_exits_nonzero_below_the_floor(tmp_path, monkeypatch):
+    monkeypatch.setattr(clf, "load_small", lambda root: _small_data())
+    monkeypatch.setattr(clf, "test_accuracy", lambda *a, **k: 0.97)
+    assert clf.main(["--small", "--out-dir", str(tmp_path), "--epochs", "1"]) == 1
+    assert json.loads((tmp_path / "classifier_small.json").read_text())["test_accuracy"] == 0.97
