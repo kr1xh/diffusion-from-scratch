@@ -158,8 +158,8 @@ def _as_rows(a, name: str) -> np.ndarray:
 def nearest_distance(queries, reference, chunk: int = 256) -> np.ndarray:
     """Euclidean distance from each flattened query to its nearest reference row, as a float64 vector (len(queries),).
 
-    Queries go through in blocks of `chunk` rows, so memory holds one (chunk, len(reference)) matrix at a time. The
-    nearest row is found with a squared-norm shortcut and its distance is then recomputed from the difference, so a
+    Queries go through in blocks of `chunk` rows, so memory holds one (chunk, len(reference)) matrix of scores at a time
+    (about 123 MB at chunk 256 against 60000 rows). The nearest row is found with a squared-norm shortcut and its distance is then recomputed from the difference, so a
     query that is a row of the reference gets exactly 0.
     """
     if isinstance(chunk, bool) or not isinstance(chunk, (int, np.integer)) or chunk < 1:
@@ -169,9 +169,14 @@ def nearest_distance(queries, reference, chunk: int = 256) -> np.ndarray:
         raise ValueError(f"queries and reference must have the same width, got {q.shape[1]} and {r.shape[1]}")
     r_sq = np.einsum("ij,ij->i", r, r)
     out = np.empty(len(q))
+    buf = np.empty((min(chunk, len(q)), len(r)))  # the one block of scores that is ever held
     for i in range(0, len(q), chunk):
         block = q[i:i + chunk]
-        nearest = (r_sq - 2.0 * (block @ r.T)).argmin(axis=1)  # the query's own squared norm is the same for every row
+        scores = buf[:len(block)]
+        np.matmul(block, r.T, out=scores)
+        scores *= -2.0
+        scores += r_sq  # the query's own squared norm is the same for every row, so it is left out
+        nearest = scores.argmin(axis=1)
         out[i:i + chunk] = np.linalg.norm(block - r[nearest], axis=1)
     return out
 

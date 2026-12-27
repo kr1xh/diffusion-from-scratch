@@ -415,10 +415,10 @@ def test_memory_stays_flat_in_the_number_of_queries():
     rng = np.random.default_rng(24)
     q, r = rng.standard_normal((3000, 4)), rng.standard_normal((3000, 4))
     tracemalloc.start()
-    nearest_distance(q, r, chunk=8)
+    nearest_distance(q, r, chunk=64)
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
-    assert peak < 10_000_000  # a full 3000 by 3000 matrix of float64 is 72 MB
+    assert peak < 1.5 * 64 * len(r) * 8  # one block of scores, where a full 3000 by 3000 matrix of float64 is 72 MB
 
 
 @pytest.mark.parametrize("bad", [0, -1, 1.5, True, "8"])
