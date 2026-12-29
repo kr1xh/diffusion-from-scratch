@@ -13,6 +13,7 @@ Hardware for every run: an AMD Ryzen 7 3700U laptop CPU (4 cores, 8 threads) wit
 | [Jobs](#running-training-jobs-side-by-side-on-this-laptop) | How many training jobs can share the laptop? | Three jobs at one thread each give 1.6 to 1.75 times the throughput of one job at four threads. This was measured on the default model. |
 | [Pilot](#pilot-gate-do-the-samples-read-as-the-requested-digit) | Which learning rate and EMA decay, and do the samples read as the requested digit? | Learning rate 2e-3 and EMA decay 0.999, where the decay is provisional because the shadows differ by about 0.3%. The default model on 28 by 28 images did not reach the 0.80 rule (0.262 after 2500 steps; a smaller model reached 0.659 after 6000). The smaller model on 14 by 14 pooled images passed at 0.971 after 6000 steps. One seed per run, and the classifier reads the samples repeated back to 28 by 28. |
 | [Small pilot](#pilot-on-the-small-model-learning-rate-ema-decay-and-the-gate) | Do the learning rate and EMA decay hold on the small model, and do its samples read as the requested digit? | Learning rate 4e-3, the top of the grid, with EMA decay 0.999. The decay still decides nothing. 0.990 of 1000 samples read as the requested digit against the 0.80 rule. |
+| [2](#2-is-fid-m-with-the-small-classifier-a-usable-yardstick) | Is FID-M with the small classifier a usable yardstick? | Not at this setting, by the rule I set in advance. The mean score rises at every level of blur, noise and masking in all five draws, and the classifier passes its 0.98 floor (0.9847). The two rules on the real-versus-real floor fail for noise: the floor between clean draws of 3000 digits spans 1.5 around a mean of 7.6, and noise with sigma 0.05 adds only 0.44. Blur of radius 1 adds 1171 and masking 5% adds 9.2, both clear of it. Study 3 leads with class accuracy. One classifier, five draws, artificial damage. |
 
 ---
 
@@ -266,3 +267,78 @@ The earlier gate run on the same model and image size (run 3, learning rate 2e-3
 - The classifier reads blurry 14 by 14 digits repeated 2 by 2. Its 0.9847 on real digits is 0.47 points above the 0.98 floor.
 - The sweep ran at 0.75 to 0.92 seconds per step with other programs open and 1.7 to 3.0 GB of free memory. Each run peaked at 699 MB over all 6000 steps, the same as the 300-step probe, so the 750 MB job size used to start jobs holds.
 - My job launcher stopped the first attempt at the gate when free memory on the laptop ran low, about 3 minutes in and with 2693 MB free when it started. That says nothing about the job's own memory use, which peaked at 531 MB in the finished run. Nothing was written. I ran the same command again 50 minutes later and it finished, with 1329 MB free when it started.
+
+---
+
+## 2. Is FID-M with the small classifier a usable yardstick?
+
+```
+python -m experiments.mnist_classifier --small
+python -m experiments.study2_metric --out results/study2.json
+python -m experiments.study2_metric --out results/study2.json --plot docs/figures/study2_metric.png
+```
+
+The scoring run took 366 seconds and peaked at 632 MB. It does no training and no sampling. It ran on commit `3dd7390`, before the figure code was added. The raw numbers are in `results/study2.json`.
+
+**Setup.** FID-M is the Fréchet distance between Gaussians fitted to the 128 hidden features that `classifier_small` computes for two sets of digits. That classifier is the one trained on pooled 14 by 14 digits, and it reads them repeated 2 by 2 back to 28 by 28. The reference is fixed: 3000 test digits, 300 of each class. The scored images are class-matched random draws of 3000 training digits, 300 of each class, one draw for each seed from 0 to 4. Each draw is scored clean and under three kinds of damage at growing strength:
+
+- blur: a box average of radius 1 to 4 pixels, edge pixels repeated
+- noise: Gaussian with sigma 0.05 to 0.8 on the [-1, 1] scale, clipped back to [-1, 1]
+- mask: a fraction 0.05 to 0.6 of the pixels in each image set to -1, an exact count per image
+
+Level 0 of every kind is the clean draw, so its score is the real-versus-real floor of that draw. The damage of a draw uses the draw's seed. Within a draw the noise is the same noise scaled up at each level, and the pixels masked at a lower level are also masked at the higher ones. Test digits are never scored because the reference is made of test digits. The floor is also scored for draws of 500 and 1000 digits on the same five seeds.
+
+I fixed four rules in the issue before the run, and `decide` applies them to the numbers:
+
+- (a) for each kind, the mean FID-M over the five draws rises at every level
+- (b) the mean floor at 3000 digits is below half of the mean FID-M at the first damaged level of every kind
+- (c) the spread of the five floors at 3000 digits (largest minus smallest) is below half of the gap between the mean at level 0 and the mean at the first damaged level, for every kind
+- (d) `classifier_small` scores at least 0.98 on the 10000 real test digits
+
+If one fails, the metric is not usable at this setting and Study 3 leads with class accuracy.
+
+Mean FID-M over the five draws, by level:
+
+| Level | Blur radius | Blur | Noise sigma | Noise | Mask fraction | Mask |
+|---|---|---|---|---|---|---|
+| 0 | 0 | 7.6 | 0 | 7.6 | 0 | 7.6 |
+| 1 | 1 | 1178.5 | 0.05 | 8.1 | 0.05 | 16.8 |
+| 2 | 2 | 2476.5 | 0.1 | 10.2 | 0.1 | 40.9 |
+| 3 | 3 | 3000.1 | 0.2 | 23.9 | 0.2 | 121.8 |
+| 4 | 4 | 3199.0 | 0.4 | 123.6 | 0.4 | 411.4 |
+| 5 | | | 0.8 | 461.6 | 0.6 | 891.9 |
+
+The real-versus-real floor by draw size:
+
+| Digits per draw | Mean floor | Range over five draws | Spread |
+|---|---|---|---|
+| 500 | 21.5 | 16.9 to 24.1 | 7.1 |
+| 1000 | 13.1 | 11.1 to 15.1 | 4.0 |
+| 3000 | 7.6 | 6.8 to 8.3 | 1.5 |
+
+![FID-M of real digits against the level of blur, noise and masking, three panels on a shared log axis, with the real-versus-real floor as a dashed line and a grey band](docs/figures/study2_metric.png)
+
+**Answer.** Rules (a) and (d) hold and (b) and (c) fail. By the rule I set in advance FID-M is not usable at this setting, so Study 3 leads with class accuracy.
+
+| Rule | Blur | Noise | Mask |
+|---|---|---|---|
+| (a) mean rises at every level | yes | yes | yes |
+| (a) single draws that rise at every level | 5 of 5 | 5 of 5 | 5 of 5 |
+| (b) floor 7.63 against half the first-level mean | below 589.3 | above 4.04 | below 8.40 |
+| (c) spread 1.50 against half the first-level gap | below 585.4 | above 0.22 | below 4.59 |
+
+(d) holds with an accuracy of 0.9847.
+
+Both failures come from one kind of damage at one level, noise with sigma 0.05. It lifts the mean score from 7.63 to 8.07. In each of the five draws the score does go up, by 0.22 to 0.66, but that is less than the 1.5 by which clean draws differ from one another, so a single score cannot be read at that level. Blur and masking pass both rules at their first level. A blur of radius 1 lifts the score to 1178.5, and masking 5% of the pixels lifts it to 16.8, where the floor sits below half of that by 0.8. After I saw the numbers I checked one more thing, which does not change the verdict: for noise, rules (b) and (c) would both hold from sigma 0.2 (mean 23.9).
+
+Rule (a) holds everywhere, though its evidence is weaker than it looks because the damage within a draw is nested (see the limits).
+
+The floor falls as the draw grows, from 21.5 at 500 digits to 13.1 at 1000 and 7.6 at 3000, and its spread falls from 7.1 to 4.0 to 1.5. Scores made with different sample counts cannot be compared with each other. A study that scores fewer than 3000 samples has a coarser resolution than the 1.5 found here.
+
+**Limits.**
+- One classifier, one dataset, 14 by 14 digits and five draws. The spread of five floors is itself a rough number, and a sixth draw could widen it.
+- The damage is artificial and is not the kind of error a diffusion model makes. The result says how FID-M handles blur, noise and masks, and nothing about how it handles a model's wrong strokes.
+- The scored digits are training images of `classifier_small`, while the reference is made of test digits it has not seen. The floor therefore holds a gap between seen and unseen digits that I did not measure, and the generated samples of Study 3 will not have it, so the 7.6 may not carry over to them.
+- A draw keeps its noise and masks across levels, so each curve is smoother and rises more steadily than corruptions drawn fresh at every level would. The 5 of 5 draws that rise at every level in rule (a) is partly built in by this.
+- Blur of radius 1 already scores 1178.5. I did not look into why a 3 by 3 average moves the features that far. The three kinds use different units, so their scores cannot be compared level for level.
+- The numbers come from one run of the five seeds.

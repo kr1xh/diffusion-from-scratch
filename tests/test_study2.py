@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from test_metrics import digits
+from test_study1 import png_size
 
 from experiments import study2_metric as s2
 from experiments.metrics import make_data
@@ -284,3 +285,22 @@ def test_main_loads_the_data_and_the_classifier_it_was_told_to(world, tmp_path, 
     assert seen == {"root": Path("somewhere"), "classifier": Path("clf.pt")}
     saved = json.loads((tmp_path / "o.json").read_text(encoding="utf-8"))
     assert saved["seeds"] == [0] and set(saved["floors"]) == {"100"}
+
+
+def test_the_figure_is_880_wide_and_of_a_sensible_height(tmp_path):
+    s2.plot(result_of(), tmp_path / "f.png")
+    w, h = png_size(tmp_path / "f.png")
+    assert w == 880 and 350 <= h <= 500
+
+
+def test_the_figure_command_reads_the_saved_result(tmp_path):
+    saved = tmp_path / "s.json"
+    saved.write_text(json.dumps(result_of()), encoding="utf-8")
+    fig = tmp_path / "sub" / "f.png"
+    assert main(["--plot", str(fig), "--out", str(saved)]) == 0
+    assert png_size(fig)[0] == 880
+
+
+def test_the_figure_command_says_so_when_there_is_no_result(tmp_path, capsys):
+    assert main(["--plot", str(tmp_path / "f.png"), "--out", str(tmp_path / "missing.json")]) == 1
+    assert "missing.json" in capsys.readouterr().err and not (tmp_path / "f.png").exists()
