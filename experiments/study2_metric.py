@@ -4,6 +4,7 @@ Real training digits are scored against the fixed test-digit reference, clean an
 masking. The decision rules were fixed in the issue before the run; `decide` applies them to the numbers.
 
     python -m experiments.study2_metric --out results/study2.json
+    python -m experiments.study2_metric --out results/study2.json --plot docs/figures/study2_metric.png
 """
 
 import argparse
@@ -13,6 +14,10 @@ import time
 from pathlib import Path
 
 import numpy as np
+from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from matplotlib.ticker import FuncFormatter, NullFormatter
 
 from experiments import concurrency as cc
 from experiments.metrics import _check14, _check_n, class_balanced, features, make_data, real_floor
@@ -91,6 +96,58 @@ def decide(result: dict) -> dict:
             "draws_monotone": {k: int((np.diff(v, axis=0) > 0).all(axis=0).sum()) for k, v in fid.items()}}
 
 
+COLORS = {"blur": "#257de0", "noise": "#f47230", "mask": "#00b894"}  # dataviz palette slots 1 to 3, validated on white
+MARKERS = {"blur": "o", "noise": "s", "mask": "^"}
+UNITS = {"blur": "Box radius in pixels", "noise": "Sigma on the [-1, 1] scale", "mask": "Fraction of pixels set to -1"}
+
+
+def plot(result: dict, out: Path) -> None:
+    """One panel per corruption on a shared log axis: FID-M of each draw (small marks), their mean (line), the floor behind."""
+    d = decide(result)
+    floors = np.asarray(result["floors"][str(result["n"])])
+    ink, soft = "#191919", "#666666"
+    fig = Figure(figsize=(8.8, 4.4), dpi=100, facecolor="white")
+    axes = fig.subplots(1, len(KINDS), sharey=True)
+    for ax, kind in zip(axes, KINDS):
+        draws = np.asarray(result["fid"][kind])  # (levels, draws)
+        mean = d["mean_fid"][kind]
+        x = np.arange(len(mean))
+        ax.axhspan(floors.min(), floors.max(), color="#d9d9d9", lw=0)
+        ax.axhline(d["floor_mean"], color=soft, lw=1, ls=(0, (5, 4)))
+        ax.plot(np.repeat(x, draws.shape[1]), draws.ravel(), ls="", marker=MARKERS[kind], ms=3, color=COLORS[kind], alpha=0.45)
+        ax.plot(x, mean, color=COLORS[kind], lw=1.8, marker=MARKERS[kind], ms=5.5)
+        for i in (1, len(mean) - 1):  # the first damaged level and the last one carry their values
+            ax.annotate(f"{mean[i]:.0f}" if mean[i] >= 100 else f"{mean[i]:.1f}", (i, mean[i]), xytext=(0, 7), textcoords="offset points", ha="center", color=ink, fontsize=8.5)
+        ax.text(len(mean) - 1, d["floor_mean"] * 0.8, f"floor {d['floor_mean']:.1f}", ha="right", va="top", color=soft, fontsize=8)
+        ax.set_xticks(x, [f"{v:g}" for v in LEVELS[kind]])
+        ax.set_xlim(-0.4, len(mean) - 0.6)
+        ax.set_xlabel(UNITS[kind], color=soft, fontsize=8.5)
+        ax.set_title(kind.capitalize(), loc="left", color=ink, fontsize=11)
+        ax.grid(axis="y", color="#e6e6e6", lw=0.6)
+        ax.tick_params(colors=soft, labelsize=8)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color("#cccccc")
+    axes[0].set_yscale("log")
+    axes[0].set_ylim(4, 9000)
+    axes[0].yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    axes[0].yaxis.set_minor_formatter(NullFormatter())
+    axes[0].set_ylabel("FID-M (log scale)", color=soft, fontsize=9)
+    handles = [Line2D([], [], color=soft, lw=1.8, marker="o", ms=5.5), Line2D([], [], color=soft, ls="", marker="o", ms=3, alpha=0.6),
+               Patch(facecolor="#d9d9d9"), Line2D([], [], color=soft, lw=1, ls=(0, (5, 4)))]
+    labels = ["Mean of five draws", "One draw", "Range of the five real-versus-real floors", "Mean floor"]
+    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, 0.075), ncol=4, frameon=False, fontsize=8, labelcolor=ink)
+    n = result["n"]
+    fig.text(0.01, 0.015, f"Each of the {len(result['seeds'])} draws is {n} real training digits, scored against a fixed set of test digits. A draw keeps its noise and masks\n"
+             "across levels, so the curves are smoother than independent corruptions would be. Level 0 is the unchanged draw.",
+             color=soft, fontsize=7.5, va="bottom")
+    fig.suptitle("FID-M of real digits under growing damage", x=0.01, ha="left", color=ink, fontsize=12)
+    fig.subplots_adjust(left=0.075, right=0.99, top=0.84, bottom=0.27, wspace=0.08)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out, dpi=100)
+
+
 def _ints(text: str) -> tuple[int, ...]:
     return tuple(int(v) for v in text.split(","))
 
@@ -99,6 +156,7 @@ def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m experiments.study2_metric", description=__doc__.split("\n")[0])
     ap.add_argument("--out", type=Path, default=Path("results/study2.json"))
     ap.add_argument("--force", action="store_true", help="overwrite an existing result")
+    ap.add_argument("--plot", type=Path, help="write the figure from the result at --out and exit")
     ap.add_argument("--n", type=int, default=3000, help="images per draw (default: 3000)")
     ap.add_argument("--floor-ns", type=_ints, default=(500, 1000, 3000), help="floor sizes, comma separated, must include --n")
     ap.add_argument("--seeds", type=_ints, default=(0, 1, 2, 3, 4), help="one draw and one corruption stream per seed")
@@ -110,6 +168,12 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv=None, *, data=None, net=None) -> int:
     args = _parser().parse_args(argv)
+    if args.plot:
+        if not args.out.exists():
+            print(f"{args.out} not found, run the study first", file=sys.stderr)
+            return 1
+        plot(json.loads(args.out.read_text(encoding="utf-8")), args.plot)
+        return 0
     if args.out.exists() and not args.force:
         print(f"{args.out} exists, pass --force to overwrite it", file=sys.stderr)
         return 1
