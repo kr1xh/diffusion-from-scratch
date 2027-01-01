@@ -38,6 +38,17 @@ def default_threads(jobs: int) -> int:
     return max(1, CORES // jobs)
 
 
+def mem_available_mb(path="/proc/meminfo") -> float | None:
+    """MemAvailable from a Linux meminfo file in MB (it counts reclaimable cache), or None when the file or line is missing."""
+    try:
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1024  # the file gives kB
+    except OSError:
+        pass
+    return None
+
+
 def free_ram_mb() -> float:
     if sys.platform == "win32":
         class Status(ctypes.Structure):
@@ -49,7 +60,8 @@ def free_ram_mb() -> float:
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
             raise OSError("GlobalMemoryStatusEx failed")
         return s.avail_phys / 2**20
-    return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**20
+    available = mem_available_mb()
+    return available if available is not None else os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**20
 
 
 def peak_rss_mb() -> float:
