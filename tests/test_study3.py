@@ -105,6 +105,11 @@ def test_score_uses_fifty_network_calls_for_every_arm(arm, world, trained, monke
     assert r["sampler"] == ("euler" if arm == "flow" else "ddim") and r["arm"] == arm and r["seed"] == 0
 
 
+def test_score_records_the_machine_that_made_it(world, trained):
+    env = score(trained["linear-eps-s0"], world[3], world[2], n=10)["env"]
+    assert {"python", "numpy", "torch", "platform", "cpu_count"} <= set(env) and env["cpu_count"] >= 1
+
+
 def test_flow_arm_reports_bits_per_dimension_as_not_applicable(world, trained):
     assert score(trained["flow-s0"], world[3], world[2], n=10)["bits"] == NOT_APPLICABLE
     for arm in ("linear-eps", "cosine-eps"):
@@ -258,7 +263,8 @@ def test_score_then_report_write_the_decision(world, trained, tmp_path, monkeypa
     assert s3.main(["report", "--root", str(root), "--steps", "4", "--out", str(out)], **kw) == 0
     result = json.loads(out.read_text(encoding="utf-8"))
     assert set(result["scores"]) == set(ARMS) and all(len(v) == 3 for v in result["scores"].values())
-    assert result["decision"] == decide(result["scores"]) and {"python", "numpy"} <= set(result["env"])
+    assert result["decision"] == decide(result["scores"])
+    assert result["env"] == [result["scores"]["flow"][0]["env"]]  # one machine scored all nine, so one entry
     report = ["report", "--root", str(root), "--steps", "4", "--out", str(out)]
     with pytest.raises(FileExistsError, match="--force"):
         s3.main(report, **kw)

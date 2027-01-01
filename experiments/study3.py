@@ -12,6 +12,7 @@ of 3000 samples. Bits per dimension is a second finding for the two epsilon arms
 import argparse
 import json
 import math
+import os
 import platform
 import sys
 import time
@@ -103,6 +104,11 @@ def bits_vs_oracle(model_fn, s, x0, y, seed: int = 0) -> dict:
 
 # ---- scoring ----
 
+def machine() -> dict:
+    return {"python": platform.python_version(), "numpy": np.__version__, "torch": torch.__version__,
+            "platform": platform.platform(), "cpu_count": os.cpu_count()}
+
+
 def score(job: Job, data, net, *, n: int = N_SAMPLES) -> dict:
     """FID-M, class accuracy and nearest-neighbour numbers of `n` samples at 50 network calls, plus bits for epsilon arms."""
     run = load_run(job.run_dir, require_complete=True)  # a run that stopped part way is refused before any sampling
@@ -117,7 +123,8 @@ def score(job: Job, data, net, *, n: int = N_SAMPLES) -> dict:
     else:
         with run.emas[EMA].applied(run.model):
             bits = bits_vs_oracle(model_fn_from(run.model), s, data.ref14, data.y_ref)
-    return {**result, "arm": job.arm, "seed": job.seed, "bits": bits, "seconds": time.time() - start, "peak_rss_mb": peak_rss_mb()}
+    return {**result, "arm": job.arm, "seed": job.seed, "bits": bits, "seconds": time.time() - start, "peak_rss_mb": peak_rss_mb(),
+            "env": machine()}
 
 
 # ---- the decision, fixed before any run ----
@@ -229,9 +236,11 @@ def _report(args, jobs) -> int:
         if not path.exists():
             raise FileNotFoundError(f"{job.name} is not scored: run the score command first ({path} is missing)")
         scores[job.arm].append(json.loads(path.read_text(encoding="utf-8")))
-    result = {"scores": scores, "decision": decide(scores), "steps": args.steps,
-              "env": {"python": platform.python_version(), "numpy": np.__version__, "torch": torch.__version__,
-                      "platform": platform.platform()}}
+    envs = []  # the machines that scored, not the one running report
+    for row in (r for rows in scores.values() for r in rows):
+        if row["env"] not in envs:
+            envs.append(row["env"])
+    result = {"scores": scores, "decision": decide(scores), "steps": args.steps, "env": envs}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=1), encoding="utf-8")
     print(result["decision"]["verdict"])
