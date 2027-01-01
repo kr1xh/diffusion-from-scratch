@@ -131,6 +131,18 @@ def test_free_ram_reads_a_plausible_number_of_megabytes():
     assert 50 < cc.free_ram_mb() < 1_000_000  # a kilobyte or byte count would fall outside
 
 
+def test_mem_available_reads_the_kernel_estimate_in_megabytes(tmp_path):
+    f = tmp_path / "meminfo"
+    f.write_text("MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:    2097152 kB\n", encoding="utf-8")
+    assert cc.mem_available_mb(f) == 2048.0  # reclaimable cache counts, unlike MemFree
+
+
+def test_mem_available_is_none_without_the_file_or_the_line(tmp_path):
+    f = tmp_path / "meminfo"
+    f.write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
+    assert cc.mem_available_mb(f) is None and cc.mem_available_mb(tmp_path / "absent") is None
+
+
 def test_the_command_writes_a_table_and_the_json(tmp_path, capsys):
     out = tmp_path / "c.json"
     rc = cc.main(["--jobs", "1", "2", "--steps", "2", "--out", str(out), "--synthetic"], cfg=TINY)
