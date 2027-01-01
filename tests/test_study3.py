@@ -135,6 +135,12 @@ def test_score_refuses_a_run_that_stopped_part_way(world, tmp_path):
         score(job, world[3], world[2], n=10)
 
 
+def test_score_refuses_a_run_made_with_another_config(world, trained):
+    job = trained["linear-eps-s0"]
+    with pytest.raises(ValueError, match="different config"):
+        score(replace(job, cfg=replace(job.cfg, lr=1e-3)), world[3], world[2], n=10)
+
+
 def test_score_leaves_the_trained_weights_unchanged(world, trained):
     job = trained["linear-eps-s0"]
     before = {f: (job.run_dir / f).read_bytes() for f in ("ckpt.npz", "config.json")}

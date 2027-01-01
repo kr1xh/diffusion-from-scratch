@@ -112,6 +112,8 @@ def machine() -> dict:
 def score(job: Job, data, net, *, n: int = N_SAMPLES) -> dict:
     """FID-M, class accuracy and nearest-neighbour numbers of `n` samples at 50 network calls, plus bits for epsilon arms."""
     run = load_run(job.run_dir, require_complete=True)  # a run that stopped part way is refused before any sampling
+    if run.config != job.cfg:
+        raise ValueError(f"{job.run_dir} was written with a different config, so it is not this job")
     start = time.time()
     flow = job.cfg.objective == "flow"
     result = metrics.score_run(job.run_dir, EMA, net, n=n, steps=SAMPLE_STEPS, sampler="euler" if flow else "ddim", eta=0.0,
