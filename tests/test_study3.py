@@ -255,6 +255,45 @@ def test_train_command_stops_with_a_message_when_no_job_fits_in_memory(world, tm
         s3.main(["train", "--root", str(tmp_path), "--steps", "2", "--wait-minutes", "0"], data=(*world[0], *world[1]), model=TINY)
 
 
+def test_seeds_flag_trains_and_scores_only_the_named_seeds(world, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cc, "free_ram_mb", lambda: 8000.0)
+    kw = dict(data=(*world[0], *world[1]), net=world[2], model=TINY)
+    common = ["--root", str(tmp_path), "--steps", "2"]
+    assert s3.main(["train", *common, "--wait-minutes", "0", "--seeds", "2"], **kw) == 0
+    out = capsys.readouterr().out
+    assert out.count("trained ") == 3 and "-s0" not in out and "-s1" not in out
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cosine-eps-s2", "flow-s2", "linear-eps-s2"]  # every arm, one seed
+    assert s3.main(["score", *common, "--n", "10", "--ref-per-class", "5", "--seeds", "2"], **kw) == 0
+    assert capsys.readouterr().out.count("scored ") == 3
+    assert len(list(tmp_path.glob("*/score.json"))) == 3
+
+
+def test_seeds_flag_rejects_an_unknown_seed_and_report_needs_all_nine(tmp_path):
+    with pytest.raises(SystemExit):
+        s3.main(["train", "--root", str(tmp_path), "--seeds", "7"])
+    with pytest.raises(SystemExit):  # the decision compares every seed of every arm, so report takes no subset
+        s3.main(["report", "--root", str(tmp_path), "--seeds", "2"])
+
+
+def test_report_refuses_a_score_filed_under_another_run(tmp_path):
+    for job in plan(tmp_path, steps=4, model=TINY):
+        job.run_dir.mkdir()
+        bits = NOT_APPLICABLE if job.arm == "flow" else {"model": 1.0, "oracle": 0.9, "excess": 0.1}
+        row = {"arm": job.arm, "seed": job.seed, "class_accuracy": 0.9, "n": 10, "bits": bits, "env": {"cpu_count": 4}}
+        (job.run_dir / "score.json").write_text(json.dumps(row), encoding="utf-8")
+    report = ["report", "--root", str(tmp_path), "--steps", "4", "--out", str(tmp_path / "study3.json")]
+    assert s3.main(report) == 0
+    for one, other in [("linear-eps-s0", "linear-eps-s1"), ("linear-eps-s0", "cosine-eps-s0")]:  # another seed, then another arm
+        a, b = tmp_path / one / "score.json", tmp_path / other / "score.json"
+        a_text, b_text = a.read_text(encoding="utf-8"), b.read_text(encoding="utf-8")
+        a.write_text(b_text, encoding="utf-8")
+        b.write_text(a_text, encoding="utf-8")  # as if two downloaded folders were merged the wrong way
+        with pytest.raises(ValueError, match=f"{other}.*not {one}"):
+            s3.main([*report, "--force"])
+        a.write_text(a_text, encoding="utf-8")
+        b.write_text(b_text, encoding="utf-8")
+
+
 def test_score_then_report_write_the_decision(world, trained, tmp_path, monkeypatch, capsys):
     root, out = next(iter(trained.values())).run_dir.parent, tmp_path / "study3.json"
     kw = dict(data=(*world[0], *world[1]), net=world[2], model=TINY)
