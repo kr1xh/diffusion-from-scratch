@@ -190,6 +190,8 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--steps", type=int, default=STEPS, help=f"training steps of every run (default: {STEPS})")
         if name != "report":
             p.add_argument("--data-root", type=Path, default=Path("data"))
+            p.add_argument("--seeds", nargs="+", type=int, choices=SEEDS, default=list(SEEDS),
+                           help="train or score only these seeds, to split the nine runs across machines (default: all three)")
     sub.choices["train"].add_argument("--wait-minutes", type=float, default=60.0,
                                       help="how long to wait for free memory before each run, then stop (default: 60)")
     s = sub.choices["score"]
@@ -237,7 +239,10 @@ def _report(args, jobs) -> int:
         path = job.run_dir / "score.json"
         if not path.exists():
             raise FileNotFoundError(f"{job.name} is not scored: run the score command first ({path} is missing)")
-        scores[job.arm].append(json.loads(path.read_text(encoding="utf-8")))
+        row = json.loads(path.read_text(encoding="utf-8"))
+        if (row["arm"], row["seed"]) != (job.arm, job.seed):
+            raise ValueError(f"{path} holds the score of {row['arm']}-s{row['seed']}, not {job.name}")
+        scores[job.arm].append(row)
     envs = []  # the machines that scored, not the one running report
     for row in (r for rows in scores.values() for r in rows):
         if row["env"] not in envs:
@@ -254,6 +259,7 @@ def main(argv=None, *, data=None, net=None, model=SMALL) -> int:
     jobs = plan(args.root, args.steps, model)
     if args.command == "report":
         return _report(args, jobs)
+    jobs = [job for job in jobs if job.seed in args.seeds]
     x_train, y_train, x_test, y_test = data if data is not None else load_small(args.data_root)
     if args.command == "train":
         return _train(args, jobs, (x_train, y_train))
